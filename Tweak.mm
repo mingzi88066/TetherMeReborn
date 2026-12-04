@@ -13,6 +13,9 @@
 #import <notify.h>
 #import <mach-o/dyld.h>
 #import <string.h>
+#import <fcntl.h>
+#import <unistd.h>
+#import <sys/stat.h>
 
 /*
  * TetherMe Reborn  —  iOS 15–17 (rootless / roothide)
@@ -56,7 +59,34 @@ extern int sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp,
 #define TMR_DOMAIN CFSTR("com.tmr.tethermereborn")
 #define TMR_TAG    @"[TetherMeReborn]"
 
-#define TMRLOG(fmt, ...) NSLog(@"%@ " fmt, TMR_TAG, ##__VA_ARGS__)
+/* 日志同时写系统日志和 /var/mobile/Library/Logs/TetherMeReborn.log，
+ * 后者可以让 toggletether diag 一次性导出，省得用户去翻 Console。 */
+#define TMR_LOG_PATH @"/var/mobile/Library/Logs/TetherMeReborn.log"
+
+static void TMRWriteLogFile(NSString *msg) {
+    static int fd = -1;
+    static BOOL ready = NO;
+    if (!ready) {
+        ready = YES;
+        [[NSFileManager defaultManager] createDirectoryAtPath:@"/var/mobile/Library/Logs"
+                                  withIntermediateDirectories:YES attributes:nil error:NULL];
+        struct stat st;
+        if (stat([TMR_LOG_PATH UTF8String], &st) == 0 && st.st_size > 512 * 1024) {
+            unlink([TMR_LOG_PATH UTF8String]);
+        }
+        fd = open([TMR_LOG_PATH UTF8String], O_WRONLY | O_CREAT | O_APPEND, 0644);
+    }
+    if (fd < 0) return;
+    NSString *line = [msg stringByAppendingString:@"\n"];
+    const char *c = [line UTF8String];
+    if (c) write(fd, c, strlen(c));
+}
+
+#define TMRLOG(fmt, ...) do { \
+    NSString *__tmr_line = [NSString stringWithFormat:@"%@ " fmt, TMR_TAG, ##__VA_ARGS__]; \
+    NSLog(@"%@", __tmr_line); \
+    TMRWriteLogFile(__tmr_line); \
+} while (0)
 
 /* ─────────────────────────  preferences  ───────────────────────── */
 
@@ -464,6 +494,24 @@ static NSString *TMRResolveSource(void) {
     return sel.length ? sel : nil;
 }
 
+static void TMRDumpDict(CFDictionaryRef d) {
+    if (!d || CFGetTypeID(d) != CFDictionaryGetTypeID()) return;
+    if (!TMRBoolPref(CFSTR("debugLog"), NO)) return;
+    CFIndex n = CFDictionaryGetCount(d);
+    if (n <= 0) { TMRLOG(@"  （字典为空）"); return; }
+    const void **keys = (const void **)calloc((size_t)n, sizeof(void *));
+    const void **vals = (const void **)calloc((size_t)n, sizeof(void *));
+    if (!keys || !vals) { free(keys); free(vals); return; }
+    CFDictionaryGetKeysAndValues(d, keys, vals);
+    for (CFIndex i = 0; i < n; i++) {
+        NSString *k = [NSString stringWithFormat:@"%@", (__bridge id)keys[i]];
+        NSString *v = [NSString stringWithFormat:@"%@", (__bridge id)vals[i]];
+        TMRLOG(@"  %@ = %@", k, v);
+    }
+    free(keys);
+    free(vals);
+}
+
 static CFMutableDictionaryRef TMRRewriteUpstream(CFDictionaryRef dict) {
     CFStringRef ifName = (CFStringRef)CFDictionaryGetValue(dict, CFSTR("interfaceName"));
     if (!ifName || CFGetTypeID(ifName) != CFStringGetTypeID()) return NULL;
@@ -501,6 +549,10 @@ static CFMutableDictionaryRef TMRRewriteUpstream(CFDictionaryRef dict) {
 }
 
 static int tmr_setGlobalServiceState(void *client, int state, CFDictionaryRef dict) {
+    TMRLOG(@"SetGlobalServiceState: state=%d 进程=%@ dict=%p", state,
+           [[NSProcessInfo processInfo] processName], dict);
+    TMRDumpDict(dict);
+
     CFMutableDictionaryRef rewritten = NULL;
     if (dict && CFGetTypeID(dict) == CFDictionaryGetTypeID() &&
         TMRBoolPref(CFSTR("overrideSource"), NO) &&
@@ -513,13 +565,21 @@ static int tmr_setGlobalServiceState(void *client, int state, CFDictionaryRef di
 }
 
 static void TMRInstallNETRBHooks(void) {
-    void *sym = dlsym(RTLD_DEFAULT, "_NETRBClientSetGlobalServiceState");
-    if (!sym) {
-        void *h = dlopen("/System/Library/PrivateFrameworks/Netrb.framework/Netrb", RTLD_LAZY);
-        if (h) sym = dlsym(h, "_NETRBClientSetGlobalServiceState");
+    void *h = dlopen("/System/Library/PrivateFrameworks/Netrb.framework/Netrb", RTLD_LAZY);
+    const char *names[] = {
+        "_NETRBClientSetGlobalServiceState",
+        "netrb_client_set_global_service_state",
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        void *sym = dlsym(RTLD_DEFAULT, names[i]);
+        if (!sym && h) sym = dlsym(h, names[i]);
+        if (!sym) continue;
+        if (TMRHookSymbolRaw(sym, (void *)tmr_setGlobalServiceState,
+                             (void **)&tmr_origNETRBSetState, names[i])) {
+            return;
+        }
     }
-    TMRHookSymbolRaw(sym, (void *)tmr_setGlobalServiceState,
-                     (void **)&tmr_origNETRBSetState, "_NETRBClientSetGlobalServiceState");
+    TMRLOG(@"本进程里找不到 Netrb 的设置状态函数");
 }
 
 /* ──────────────  SpringBoard:  status-bar ("blue bar")  ────────────── */
