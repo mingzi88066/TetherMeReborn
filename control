@@ -1,0 +1,9 @@
+Package: com.tmr.tethermereborn
+Name: TetherMe Reborn
+Version: 1.0.0
+Architecture: iphoneos-arm64e
+Description: Modern (iOS 15-17, roothide/rootless) reimplementation of TetherMe: brings back native Personal Hotspot on carriers that block tethering, shares over the phone APN, and lets you pick the upstream data source.
+Maintainer: TetherMe Reborn
+Author: TetherMe Reborn
+Section: Tweaks
+Depends: firmware (>= 15.0), mobilesubstrate

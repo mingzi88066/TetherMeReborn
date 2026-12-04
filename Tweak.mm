@@ -1,0 +1,476 @@
+#import <Foundation/Foundation.h>
+#import <CoreFoundation/CoreFoundation.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+#import <dlfcn.h>
+#import <ifaddrs.h>
+#import <net/if.h>
+#import <netinet/in.h>
+#import <arpa/inet.h>
+#import <os/log.h>
+#import <notify.h>
+#import <mach-o/dyld.h>
+#import <string.h>
+
+/*
+ * TetherMe Reborn  —  iOS 15–17 (rootless / roothide)
+ *
+ * Reimplementation of the TetherMe 2.1.1 mechanism for modern firmware.
+ * See README.md for the reverse-engineering notes.
+ *
+ * Injected into: CommCenter, misd, BTServer, UserEventAgent (netrb),
+ *                Preferences (Settings), SpringBoard.
+ */
+
+#define TMR_DOMAIN CFSTR("com.tmr.tethermereborn")
+#define TMR_TAG    @"[TetherMeReborn]"
+
+#define TMRLOG(fmt, ...) NSLog(@"%@ " fmt, TMR_TAG, ##__VA_ARGS__)
+
+/* ─────────────────────────  preferences  ───────────────────────── */
+
+static BOOL TMRBoolPref(CFStringRef key, BOOL def);
+
+static CFPropertyListRef TMRPrefCopy(CFStringRef key) {
+    CFPropertyListRef v = CFPreferencesCopyValue(key, TMR_DOMAIN,
+                                                 kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    if (!v) {
+        v = CFPreferencesCopyValue(key, TMR_DOMAIN,
+                                   kCFPreferencesAnyUser, kCFPreferencesAnyHost);
+    }
+    return v;
+}
+
+static BOOL TMRBoolPref(CFStringRef key, BOOL def) {
+    CFPropertyListRef v = TMRPrefCopy(key);
+    if (!v) return def;
+    BOOL r = def;
+    if (CFGetTypeID(v) == CFBooleanGetTypeID()) {
+        r = CFBooleanGetValue((CFBooleanRef)v);
+    } else if (CFGetTypeID(v) == CFNumberGetTypeID()) {
+        int i = 0;
+        CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &i);
+        r = i != 0;
+    } else if (CFGetTypeID(v) == CFStringGetTypeID()) {
+        r = CFStringGetIntValue((CFStringRef)v) != 0;
+    }
+    CFRelease(v);
+    return r;
+}
+
+static NSString *TMRStrPref(CFStringRef key, NSString *def) {
+    CFPropertyListRef v = TMRPrefCopy(key);
+    if (!v) return def;
+    NSString *r = def;
+    if (CFGetTypeID(v) == CFStringGetTypeID()) r = [(__bridge NSString *)v copy];
+    CFRelease(v);
+    return r;
+}
+
+static BOOL TMRDebugEnabled(void) __attribute__((unused));
+static BOOL TMRDebugEnabled(void) {
+    static int cached = -1;
+    if (cached < 0) cached = TMRBoolPref(CFSTR("debugLog"), NO) ? 1 : 0;
+    return cached == 1;
+}
+
+/* ─────────────────────────  arch / symbol helpers  ───────────────────────── */
+
+typedef void (*TMRMSHookFunction_t)(void *symbol, void *replace, void **result);
+
+static TMRMSHookFunction_t TMRGetMSHookFunction(void) {
+    static TMRMSHookFunction_t fn;
+    static int tried;
+    if (!tried) {
+        tried = 1;
+        fn = (TMRMSHookFunction_t)dlsym(RTLD_DEFAULT, "MSHookFunction");
+        if (!fn) {
+            void *ellekit = dlopen("/usr/lib/libellekit.dylib", RTLD_LAZY);
+            if (!ellekit) ellekit = dlopen("/usr/lib/libsubstrate.dylib", RTLD_LAZY);
+            if (ellekit) fn = (TMRMSHookFunction_t)dlsym(ellekit, "MSHookFunction");
+        }
+        if (!fn) TMRLOG(@"MSHookFunction not available in this process");
+    }
+    return fn;
+}
+
+static void *TMRFindSymbol(const char *name) {
+    void *p = dlsym(RTLD_DEFAULT, name);
+    if (p) return p;
+    static void *ct;
+    if (!ct) {
+        ct = dlopen("/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony", RTLD_LAZY);
+    }
+    if (ct) p = dlsym(ct, name);
+    return p;
+}
+
+static BOOL TMRHookSymbolRaw(void *symbol, void *replace, void **orig, const char *name) {
+    if (!symbol) return NO;
+    TMRMSHookFunction_t hook = TMRGetMSHookFunction();
+    if (!hook) return NO;
+    hook(symbol, replace, orig);
+    TMRLOG(@"hooked %s (%p)", name, symbol);
+    return YES;
+}
+
+static BOOL TMRHookSymbol(const char *name, void *replace, void **orig) {
+    void *sym = TMRFindSymbol(name);
+    if (!sym) {
+        TMRLOG(@"%@ not present", [NSString stringWithUTF8String:name]);
+        return NO;
+    }
+    return TMRHookSymbolRaw(sym, replace, orig, name);
+}
+
+/* ─────────────────────────  carrier-bundle value patching  ───────────────────────── */
+
+static BOOL TMRStrContains(CFStringRef haystack, CFStringRef needle) {
+    if (!haystack || !needle) return NO;
+    if (CFGetTypeID(haystack) != CFStringGetTypeID()) return NO;
+    return CFStringFindWithOptions(haystack, needle,
+                                   CFRangeMake(0, CFStringGetLength(haystack)),
+                                   kCFCompareCaseInsensitive, NULL);
+}
+
+static BOOL TMRKeyLooksLikeTetherKey(CFStringRef key) {
+    return TMRStrContains(key, CFSTR("tether")) || TMRStrContains(key, CFSTR("hotspot"));
+}
+
+/* Rewrites the APN list so that the tethering APN is identical to the
+ * phone (internet) APN — TetherMe's "all tethering data looks like normal
+ * phone data" behaviour. */
+static CFMutableArrayRef TMRPatchAPNArray(CFArrayRef arr) {
+    CFIndex n = CFArrayGetCount(arr);
+    if (n < 2) return NULL;
+
+    NSDictionary *base = nil;
+    for (CFIndex i = 0; i < n; i++) {
+        CFTypeRef item = CFArrayGetValueAtIndex(arr, i);
+        if (CFGetTypeID(item) != CFDictionaryGetTypeID()) continue;
+        NSDictionary *d = (__bridge NSDictionary *)item;
+        if (d[@"apn"] && [d[@"apn"] length]) { base = d; break; }
+    }
+    if (!base) return NULL;
+
+    CFMutableArrayRef out = CFArrayCreateMutableCopy(NULL, n, arr);
+    BOOL changed = NO;
+    for (CFIndex i = 0; i < n; i++) {
+        CFTypeRef item = CFArrayGetValueAtIndex(arr, i);
+        if (CFGetTypeID(item) != CFDictionaryGetTypeID()) continue;
+        NSDictionary *d = (__bridge NSDictionary *)item;
+        if ([d[@"apn"] isEqualToString:base[@"apn"]]) continue;
+
+        NSMutableDictionary *m = [d mutableCopy];
+        m[@"apn"] = base[@"apn"];
+        if (base[@"username"]) m[@"username"] = base[@"username"];
+        if (base[@"password"]) m[@"password"] = base[@"password"];
+        CFArraySetValueAtIndex(out, i, (__bridge CFTypeRef)m);
+        changed = YES;
+    }
+    if (!changed) { CFRelease(out); return NULL; }
+    return out;
+}
+
+static void TMRPatchDictionaryInPlace(CFMutableDictionaryRef m, int depth) {
+    if (depth > 4) return;
+    CFIndex n = CFDictionaryGetCount(m);
+    if (n <= 0 || n > 4096) return;
+
+    const void **keys = (const void **)calloc((size_t)n, sizeof(void *));
+    const void **vals = (const void **)calloc((size_t)n, sizeof(void *));
+    if (!keys || !vals) { free(keys); free(vals); return; }
+    CFDictionaryGetKeysAndValues(m, keys, vals);
+
+    for (CFIndex i = 0; i < n; i++) {
+        CFStringRef k = (CFStringRef)keys[i];
+        CFTypeRef v = (CFTypeRef)vals[i];
+        if (!k || CFGetTypeID(k) != CFStringGetTypeID()) continue;
+
+        CFTypeID t = CFGetTypeID(v);
+        if (t == CFBooleanGetTypeID()) {
+            if (v == kCFBooleanFalse && TMRKeyLooksLikeTetherKey(k)) {
+                TMRLOG(@"force %@ = true", (__bridge NSString *)k);
+                CFDictionarySetValue(m, k, kCFBooleanTrue);
+            }
+        } else if (t == CFDictionaryGetTypeID()) {
+            CFMutableDictionaryRef sub = CFDictionaryCreateMutableCopy(NULL, 0, (CFDictionaryRef)v);
+            if (sub) {
+                TMRPatchDictionaryInPlace(sub, depth + 1);
+                CFDictionarySetValue(m, k, sub);
+                CFRelease(sub);
+            }
+        } else if (t == CFArrayGetTypeID() && TMRBoolPref(CFSTR("forcePhoneAPN"), YES)
+                   && TMRStrContains(k, CFSTR("apn"))) {
+            CFMutableArrayRef patched = TMRPatchAPNArray((CFArrayRef)v);
+            if (patched) {
+                TMRLOG(@"rewrote APN list for key %@", (__bridge NSString *)k);
+                CFDictionarySetValue(m, k, patched);
+                CFRelease(patched);
+            }
+        }
+    }
+    free(keys);
+    free(vals);
+}
+
+/* Takes the value returned by the original Copy… call (owned by us) and
+ * returns either it, or a patched replacement. */
+static CFTypeRef TMRPatchCarrierValue(CFStringRef key, CFTypeRef value) {
+    if (!value) return NULL;
+    if (!TMRBoolPref(CFSTR("enabled"), YES)) return value;
+
+    CFTypeID t = CFGetTypeID(value);
+
+    if (t == CFBooleanGetTypeID()) {
+        if (value == kCFBooleanFalse && TMRKeyLooksLikeTetherKey(key)) {
+            TMRLOG(@"%@ -> true", (__bridge NSString *)key);
+            CFRetain(kCFBooleanTrue);
+            CFRelease(value);
+            return kCFBooleanTrue;
+        }
+        return value;
+    }
+
+    if (t != CFDictionaryGetTypeID()) return value;
+
+    CFIndex count = CFDictionaryGetCount((CFDictionaryRef)value);
+    if (count > 8192) return value;          /* not a carrier dict */
+
+    CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(NULL, 0, (CFDictionaryRef)value);
+    if (!m) return value;
+
+    TMRPatchDictionaryInPlace(m, 0);
+
+    if (CFDictionaryContainsKey(m, CFSTR("AllowTethering")) ||
+        TMRStrContains(key, CFSTR("entitlement"))) {
+        CFDictionarySetValue(m, CFSTR("AllowTethering"), kCFBooleanTrue);
+        CFDictionarySetValue(m, CFSTR("SupportsPersonalHotspot"), kCFBooleanTrue);
+        TMRLOG(@"injected AllowTethering into %@",
+               key ? (__bridge NSString *)key : @"(nil)");
+    }
+
+    CFRelease(value);
+    return m;
+}
+
+/* ──────────────  CoreTelephony carrier-bundle hooks  ────────────── */
+
+/* All these functions take (connection, key, …, error) — declaring the
+ * widest plausible signature and forwarding every argument is safe on
+ * arm64: a callee that takes fewer arguments simply ignores the extras. */
+typedef CFTypeRef (*TMRCTCopyBundleValue_t)(void *conn, CFStringRef key,
+                                            CFTypeRef a3, CFErrorRef *a4);
+
+static TMRCTCopyBundleValue_t tmr_orig_copyCBV;
+static TMRCTCopyBundleValue_t tmr_orig_copyCBVDefault;
+static TMRCTCopyBundleValue_t tmr_orig_copyCBVBundleInfo;
+
+static CFTypeRef tmr_copyCBV(void *conn, CFStringRef key, CFTypeRef a3, CFErrorRef *a4) {
+    CFTypeRef v = tmr_orig_copyCBV ? tmr_orig_copyCBV(conn, key, a3, a4) : NULL;
+    return TMRPatchCarrierValue(key, v);
+}
+
+static CFTypeRef tmr_copyCBVDefault(void *conn, CFStringRef key, CFTypeRef a3, CFErrorRef *a4) {
+    CFTypeRef v = tmr_orig_copyCBVDefault ? tmr_orig_copyCBVDefault(conn, key, a3, a4) : NULL;
+    return TMRPatchCarrierValue(key, v);
+}
+
+static CFTypeRef tmr_copyCBVBundleInfo(void *conn, CFStringRef key, CFTypeRef a3, CFErrorRef *a4) {
+    CFTypeRef v = tmr_orig_copyCBVBundleInfo ? tmr_orig_copyCBVBundleInfo(conn, key, a3, a4) : NULL;
+    return TMRPatchCarrierValue(key, v);
+}
+
+static void TMRInstallCarrierHooks(void) {
+    TMRHookSymbol("_CTServerConnectionCopyCarrierBundleValue",
+                  (void *)tmr_copyCBV, (void **)&tmr_orig_copyCBV);
+    TMRHookSymbol("_CTServerConnectionCopyCarrierBundleValueWithDefault",
+                  (void *)tmr_copyCBVDefault, (void **)&tmr_orig_copyCBVDefault);
+    TMRHookSymbol("_CTServerConnectionCopyCarrierBundleValueWithBundleInfo",
+                  (void *)tmr_copyCBVBundleInfo, (void **)&tmr_orig_copyCBVBundleInfo);
+}
+
+/* ──────────────  netrb:  "Share From" upstream override  ────────────── */
+
+typedef int (*TMRNETRBSetGlobalState_t)(void *client, int state, CFDictionaryRef dict);
+static TMRNETRBSetGlobalState_t tmr_origNETRBSetState;
+
+static BOOL TMRInterfaceIPv4(const char *name, in_addr_t *addr, in_addr_t *mask) {
+    struct ifaddrs *ifs = NULL, *i;
+    BOOL ok = NO;
+    if (getifaddrs(&ifs) != 0) return NO;
+    for (i = ifs; i; i = i->ifa_next) {
+        if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET) continue;
+        if (strcmp(i->ifa_name, name) != 0) continue;
+        in_addr_t a = ((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr;
+        if ((ntohl(a) >> 16) == 0xA9FE) continue;   /* link-local */
+        *addr = a;
+        *mask = i->ifa_netmask ? ((struct sockaddr_in *)i->ifa_netmask)->sin_addr.s_addr
+                               : htonl(0xFFFFFF00);
+        ok = YES;
+        break;
+    }
+    freeifaddrs(ifs);
+    return ok;
+}
+
+static CFMutableDictionaryRef TMRRewriteUpstream(CFDictionaryRef dict) {
+    CFStringRef ifName = (CFStringRef)CFDictionaryGetValue(dict, CFSTR("interfaceName"));
+    if (!ifName || CFGetTypeID(ifName) != CFStringGetTypeID()) return NULL;
+
+    NSString *want = TMRStrPref(CFSTR("sourceInterface"), @"pdp_ip0");
+    if (!want.length || [want isEqualToString:(__bridge NSString *)ifName]) return NULL;
+
+    in_addr_t addr = 0, mask = 0;
+    if (!TMRInterfaceIPv4(want.UTF8String, &addr, &mask)) {
+        TMRLOG(@"share-from %@: no IPv4 address, keeping %@", want, (__bridge NSString *)ifName);
+        return NULL;
+    }
+
+    CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(NULL, 0, dict);
+    if (!m) return NULL;
+
+    CFStringRef newName = (__bridge CFStringRef)want;
+    CFDictionarySetValue(m, CFSTR("interfaceName"), newName);
+
+    CFStringRef a = (__bridge CFStringRef)[NSString stringWithUTF8String:inet_ntoa(*(struct in_addr *)&addr)];
+    CFStringRef mk = (__bridge CFStringRef)[NSString stringWithUTF8String:inet_ntoa(*(struct in_addr *)&mask)];
+    if (a) CFDictionarySetValue(m, CFSTR("interfaceAddress"), a);
+    if (mk) {
+        CFDictionarySetValue(m, CFSTR("interfaceMask"), mk);
+        CFDictionarySetValue(m, CFSTR("networkMask"), mk);
+    }
+    TMRLOG(@"share-from override: %@ -> %@ (%@/%@)",
+           (__bridge NSString *)ifName, want, (__bridge NSString *)a, (__bridge NSString *)mk);
+    return m;
+}
+
+static int tmr_setGlobalServiceState(void *client, int state, CFDictionaryRef dict) {
+    CFMutableDictionaryRef rewritten = NULL;
+    if (dict && CFGetTypeID(dict) == CFDictionaryGetTypeID() &&
+        TMRBoolPref(CFSTR("overrideSource"), NO) &&
+        state == 1023) {
+        rewritten = TMRRewriteUpstream(dict);
+    }
+    int r = tmr_origNETRBSetState ? tmr_origNETRBSetState(client, state, rewritten ?: dict) : -1;
+    if (rewritten) CFRelease(rewritten);
+    return r;
+}
+
+static void TMRInstallNETRBHooks(void) {
+    void *sym = dlsym(RTLD_DEFAULT, "_NETRBClientSetGlobalServiceState");
+    if (!sym) {
+        void *h = dlopen("/System/Library/PrivateFrameworks/Netrb.framework/Netrb", RTLD_LAZY);
+        if (h) sym = dlsym(h, "_NETRBClientSetGlobalServiceState");
+    }
+    TMRHookSymbolRaw(sym, (void *)tmr_setGlobalServiceState,
+                     (void **)&tmr_origNETRBSetState, "_NETRBClientSetGlobalServiceState");
+}
+
+/* ──────────────  SpringBoard:  status-bar ("blue bar")  ────────────── */
+
+static int TMRHotspotState(void) {
+    static void *h;
+    static void *(*create)(CFAllocatorRef, CFStringRef, void *, void *);
+    static CFPropertyListRef (*copyValue)(void *, CFStringRef);
+    static int cachedState = -1;
+    static CFAbsoluteTime cachedAt;
+
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (cachedState >= 0 && now - cachedAt < 1.0) return cachedState;
+
+    if (!h) {
+        h = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration",
+                   RTLD_LAZY);
+        if (h) {
+            create = (void *(*)(CFAllocatorRef, CFStringRef, void *, void *))dlsym(h, "SCDynamicStoreCreate");
+            copyValue = (CFPropertyListRef (*)(void *, CFStringRef))dlsym(h, "SCDynamicStoreCopyValue");
+        }
+    }
+    int state = 0;
+    if (create && copyValue) {
+        void *store = create(NULL, CFSTR("TetherMeReborn"), NULL, NULL);
+        if (store) {
+            CFPropertyListRef v = copyValue(store, CFSTR("com.apple.MobileInternetSharing"));
+            if (v && CFGetTypeID(v) == CFDictionaryGetTypeID()) {
+                CFNumberRef n = (CFNumberRef)CFDictionaryGetValue((CFDictionaryRef)v, CFSTR("State"));
+                if (n && CFGetTypeID(n) == CFNumberGetTypeID())
+                    CFNumberGetValue(n, kCFNumberIntType, &state);
+            }
+            if (v) CFRelease(v);
+            CFRelease(store);
+        }
+    }
+    cachedState = state;
+    cachedAt = now;
+    return state;
+}
+
+static IMP tmr_origSetTethering;
+
+static void tmr_setTethering(id self, SEL _cmd, BOOL on, long long devices) {
+    if (!tmr_origSetTethering) return;
+
+    if (!TMRBoolPref(CFSTR("blueBar"), YES)) {
+        on = NO;
+        devices = 0;
+    } else if (!on && TMRHotspotState() == 1023) {
+        /* The carrier never told SpringBoard we are tethering, but the
+         * hotspot is up: show the indicator anyway. */
+        on = YES;
+        if (devices < 1) devices = 1;
+    }
+    ((void (*)(id, SEL, BOOL, long long))tmr_origSetTethering)(self, _cmd, on, devices);
+}
+
+static void TMRInstallSpringBoardHooks(void) {
+    Class cls = objc_getClass("SBTelephonyManager");
+    if (!cls) { TMRLOG(@"SBTelephonyManager missing"); return; }
+    SEL sel = NSSelectorFromString(@"_setIsNetworkTethering:withNumberOfDevices:");
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) { TMRLOG(@"tethering setter missing"); return; }
+    tmr_origSetTethering = method_setImplementation(m, (IMP)tmr_setTethering);
+    TMRLOG(@"hooked SBTelephonyManager tethering setter");
+}
+
+/* ─────────────────────────  entry point  ───────────────────────── */
+
+static NSString *TMRProcessName(void) {
+    return [[NSProcessInfo processInfo] processName];
+}
+
+static BOOL tmr_ctHooked, tmr_netrbHooked, tmr_springboardHooked;
+
+/* CoreTelephony and Netrb are often loaded after us (or lazily on first
+ * use), so hook them as soon as their image shows up. */
+static void TMRImageAdded(const struct mach_header *mh, intptr_t slide) {
+    (void)mh; (void)slide;
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name) continue;
+        if (!tmr_ctHooked && strstr(name, "CoreTelephony")) {
+            tmr_ctHooked = YES;
+            TMRInstallCarrierHooks();
+        } else if (!tmr_netrbHooked && strstr(name, "Netrb")) {
+            tmr_netrbHooked = YES;
+            TMRInstallNETRBHooks();
+        }
+    }
+}
+
+__attribute__((constructor)) static void TMRInit(void) {
+    @autoreleasepool {
+        NSString *proc = TMRProcessName();
+        TMRLOG(@"loaded into %@", proc);
+
+        _dyld_register_func_for_add_image(TMRImageAdded);
+
+        TMRImageAdded(NULL, 0);
+
+        if ([proc isEqualToString:@"SpringBoard"] && !tmr_springboardHooked) {
+            tmr_springboardHooked = YES;
+            TMRInstallSpringBoardHooks();
+        }
+    }
+}

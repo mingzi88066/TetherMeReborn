@@ -1,0 +1,175 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>entry</key>
+	<dict>
+		<key>cell</key>
+		<string>PSLinkCell</string>
+		<key>label</key>
+		<string>TetherMe Reborn</string>
+		<key>icon</key>
+		<string>TetherMeReborn.png</string>
+	</dict>
+	<key>title</key>
+	<string>TetherMe Reborn</string>
+	<key>items</key>
+	<array>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Personal Hotspot</string>
+			<key>footerText</key>
+			<string>Makes iOS treat every carrier as tethering-enabled: the Personal Hotspot menu appears and the hotspot starts on the phone APN, so carriers see ordinary phone traffic.</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>Enable</string>
+			<key>defaults</key>
+			<string>com.tmr.tethermereborn</string>
+			<key>key</key>
+			<string>enabled</string>
+			<key>default</key>
+			<true/>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>Share Over Phone APN</string>
+			<key>footerText</key>
+			<string>Rewrites the carrier's tethering APN to the one your phone uses for normal data.</string>
+			<key>defaults</key>
+			<string>com.tmr.tethermereborn</string>
+			<key>key</key>
+			<string>forcePhoneAPN</string>
+			<key>default</key>
+			<true/>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>Show Blue Bar</string>
+			<key>footerText</key>
+			<string>Show the blue "Personal Hotspot" status bar while tethering.</string>
+			<key>defaults</key>
+			<string>com.tmr.tethermereborn</string>
+			<key>key</key>
+			<string>blueBar</string>
+			<key>default</key>
+			<true/>
+		</dict>
+
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Data Source</string>
+			<key>footerText</key>
+			<string>Share a different connection instead of cellular. Changes apply the next time the hotspot starts.</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>Override Data Source</string>
+			<key>defaults</key>
+			<string>com.tmr.tethermereborn</string>
+			<key>key</key>
+			<string>overrideSource</string>
+			<key>default</key>
+			<false/>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>label</key>
+			<string>Share From</string>
+			<key>defaults</key>
+			<string>com.tmr.tethermereborn</string>
+			<key>key</key>
+			<string>sourceInterface</string>
+			<key>default</key>
+			<string>pdp_ip0</string>
+			<key>defaults</key>
+			<string>com.tmr.tethermereborn</string>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>validValues</key>
+			<array>
+				<string>pdp_ip0</string>
+				<string>en0</string>
+				<string>en1</string>
+				<string>en2</string>
+			</array>
+			<key>validTitles</key>
+			<array>
+				<string>Cellular</string>
+				<string>Wi-Fi</string>
+				<string>USB Ethernet</string>
+				<string>Other Ethernet</string>
+			</array>
+		</dict>
+
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Wi-Fi Options</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>Keep Broadcasting</string>
+			<key>footerText</key>
+			<string>Keep the hotspot visible to nearby devices instead of letting iOS hide it when nobody is connected.</string>
+			<key>defaults</key>
+			<string>com.tmr.tethermereborn</string>
+			<key>key</key>
+			<string>keepWiFi</string>
+			<key>default</key>
+			<false/>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>Share Over USB Only</string>
+			<key>footerText</key>
+			<string>Do not advertise the hotspot over Wi-Fi; USB and Bluetooth keep working.</string>
+			<key>defaults</key>
+			<string>com.tmr.tethermereborn</string>
+			<key>key</key>
+			<string>noWiFi</string>
+			<key>default</key>
+			<false/>
+		</dict>
+
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Diagnostics</string>
+			<key>footerText</key>
+			<string>While enabled, the tweak writes every carrier-bundle key it sees to the system log. Read it with Console.app or "log stream --predicate 'eventMessage CONTAINS \"TetherMeReborn\"'".</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>Debug Logging</string>
+			<key>defaults</key>
+			<string>com.tmr.tethermereborn</string>
+			<key>key</key>
+			<string>debugLog</string>
+			<key>default</key>
+			<false/>
+		</dict>
+	</array>
+</dict>
+</plist>

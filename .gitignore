@@ -1,0 +1,4 @@
+.theos/
+tool/.theos/
+*.o
+*.dylib

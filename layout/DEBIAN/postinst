@@ -1,0 +1,8 @@
+#!/bin/sh
+# Restart the processes that carry the tweak so the patch takes effect.
+killall -9 CommCenter 2>/dev/null
+killall -9 CommCenterClassic 2>/dev/null
+killall -9 misd 2>/dev/null
+killall -9 UserEventAgent 2>/dev/null
+killall -9 SpringBoard 2>/dev/null
+exit 0
