@@ -4,6 +4,24 @@ TetherMe（`net.tetherme.tetherme8` 2.1.1，作者 Sam Bingner）的现代重实
 
 > 原版 2015 年最后更新，二进制为 32/64 位通用库，已无法在 iOS 17 上加载（arm64e 指针认证、无根/隐根路径、CommCenter 架构变化）。本仓库不是搬运原二进制，而是按逆向结论重写实现。
 
+## 1.4.0 修了什么
+
+上一版（1.3.1）现场诊断拿到了关键数据：手机上有 `utun7 198.18.0.1/24`（Shadowrocket 的 TUN），工具也选对了接口，热点状态 1023，但**客户端流量依旧走蜂窝**。对着 `diag` 输出逐行比对，问题不是“改写失败”，而是**根本没改写**：
+
+1. `diag` 里 `sourceInterface = (未设置)`、`overrideSource = NO` —— 改写逻辑被两个开关挡在门外：要先在面板拨「改写共享上联」，再把来源选成 VPN，少一步就完全不生效，而且面板默认就是关的；
+2. `[默认路由接口] 读不到`、`[插件日志]` 为空 —— 说明执行 `toggletether` 的终端是**沙盒 App**：读不到路由表、读不到 `/var/mobile`，所以从那台终端调 `netrb` 也是被拒的（之前几次 `restart utun4` 没反应就是这个原因）；
+3. 日志只有文件一个出口，沙盒里看不到，等于没有诊断能力。
+
+对应改动：
+
+| 改动 | 说明 |
+| --- | --- |
+| 默认共享 VPN | 新增 `shareVPN`（默认 YES），不再需要两个开关；没有隧道时自动不动，热点照常走蜂窝 |
+| 按值改写字典 | 不依赖键名，先认出字典里原上联再按值替换，兼容 iOS 16 改过的键名；同时打印**原始字典**，便于确认真实键名 |
+| 只改上联侧 | `bridge*`/`ap*`/`en*` 这类共享侧接口名不再被误替换 |
+| 日志偏好通道 | 每条日志同时镜像到偏好域 `lastLog`，沙盒终端也能通过 `diag` 读出来 |
+| `toggletether fix` | 一键写入 `shareVPN=YES` + 来源 `vpn`，并提示改走设置里的开关 |
+
 ---
 
 ## 1. 原版逆向结论
@@ -125,36 +143,41 @@ iOS 的个人热点由 netrb（MobileInternetSharing）把**上联接口** NAT �
 
 1. `TMRDefaultRouteInterface()` 读内核路由表（`sysctl NET_RT_DUMP`），看默认路由落在哪个接口——开了 VPN 时通常就是 `utunN`，这是"当前活跃 VPN"最可靠的判断；
 2. 路由表拿不到时，枚举 `utun*`（已启用、有非回环 IPv4、取编号最大者），再退到 `ppp*`；
-3. 改写字典：`interfaceName` + `interfaceAddress` + `interfaceMask`/`networkMask`。隧道是点对点接口，掩码按 `/32` 写，把 NAT 源地址钉在隧道本端；
-4. `startAddress`/`endAddress`（热点 DHCP 池）保持 netrb 原值，不破坏客户端分地址。
+3. **按值改写，不假设键名**：先找出字典里原本的上联（值形如 `pdp_ip0` 的字符串）和它的 IPv4 / 掩码，把所有等于这三者的字符串值换成目标接口的值，键名叫什么都能命中；再补一份老 netrb 的标准键（`interfaceName` / `interfaceAddress` / `interfaceMask` / `networkMask`）；
+4. 只替换**上联侧**接口名（`pdp_ip* / utun* / ppp* / ipsec*`），`bridge*`、`ap*`、`en*` 这类共享侧接口一律不碰；
+5. `startAddress`/`endAddress`（热点 DHCP 池）保持 netrb 原值，不破坏客户端分地址。
 
 > 方案依据是原库残留的明文常量 `interfaceName / interfaceAddress / interfaceMask / networkMask / startAddress / endAddress`——正是这个上联字典的键。原库主逻辑被控制流平坦化混淆，无法逐指令比对，所以这是**按机制重写**而非二进制复原。
 
 ### 3.3 用法
 
-1. 设置 → TetherMe Reborn → **共享上联** → 打开「改写共享上联」；
-2. **共享来源** 选「VPN（自动检测）」；
-3. **先连 VPN，再开个人热点**（顺序反了要重启热点）；
-4. 切换 VPN 或重连后，执行 `toggletether restart`（或关掉热点再开）。
+1. **先连上 VPN**，再到「设置 → 个人热点」把它打开（1.4.0 起默认就共享 VPN，没有额外开关要拨）；
+2. 面板里的「共享来源」保持「VPN（自动检测）」即可；自动检测不准时再手动指定接口；
+3. 换 VPN 或重连之后，把「个人热点」关一次再打开（utun 编号会变，旧的上联会失效）。
 
 > 原版那句提示 `Be sure to connect to the VPN while not connected to a WiFi network` 说的就是这里：开热点会把 Wi-Fi 切成 AP 模式，**依赖 Wi-Fi 建立的 VPN 会断线重连**，utun 编号随之变化，原先改写好的上联就失效了。最稳的做法是用蜂窝网络建立 VPN（IKEv2 / OpenVPN over cellular），再开热点。
 
 命令行：
 
 ```bash
+toggletether fix               # 一键写入正确偏好（shareVPN=YES + 来源=vpn）
 toggletether source            # 看当前上联设置
 toggletether source vpn        # 自动检测 VPN
 toggletether source utun3      # 指定接口（自动检测不准时用）
 toggletether source default    # 回到蜂窝
-toggletether restart           # 关掉再开，让改动生效
+toggletether diag              # 看接口、隧道、热点状态、插件日志
 ```
 
-成功时日志会打印：
+成功时日志（`[插件日志]` 段）会打印：
 
 ```
-[TetherMeReborn] 自动检测到 VPN 接口 utun3
-[TetherMeReborn] 共享上联改写：pdp_ip0 → utun3 (10.8.0.2/255.255.255.255)，客户端流量将经 VPN 出网
+[TetherMeReborn] TetherMeReborn(wifid-123) SetGlobalServiceState：state=1023 dict=0x...
+[TetherMeReborn] TetherMeReborn(wifid-123) 原始字典（3 项）
+[TetherMeReborn] TetherMeReborn(wifid-123)     改键 kNETRBClientInterfaceName：pdp_ip0 → utun7
+[TetherMeReborn] TetherMeReborn(wifid-123) 共享上联 → utun7 198.18.0.1/255.255.255.0（原上联 pdp_ip0，命中 是）
 ```
+
+要看**真实的字典键名**，就看 `原始字典` 那几行——这是 iOS 16 上唯一能确认 netrb 协议的途径。
 
 ### 3.4 用 Shadowrocket / Clash 这类代理 App 时的注意点
 
@@ -167,9 +190,12 @@ toggletether restart           # 关掉再开，让改动生效
 
 | 现象 | 含义 | 处理 |
 | --- | --- | --- |
-| `pfctl -a com.apple.internet-sharing -sr` 里 `nat on` 还是 `pdp_ip0` | netrb 没用我们给的上联 | 换 `toggletether restart` 让它自己下发字典（1.2.2 起） |
-| `nat on utun4`，客户端仍走蜂窝 IP | 包进了隧道但被规则直连，或 App 丢弃了非本机来源的包 | 先切全局代理复测；仍不行就是 App 侧限制 |
-| 日志里 `SetGlobalServiceState` 一次都没有 | tweak 没注进调用方 | 看 `diag` 的进程与日志段 |
+| `toggletether diag` 里 `[插件日志]` 说「读不到日志」且 `[默认路由接口]` 是「读不到」 | 终端是沙盒 App，读不到 `/var/mobile`、也没有读路由表的权限 | 正常现象。日志改用偏好通道回传（1.4.0），`shareVPN` 那几行能读到就说明工具本身没问题 |
+| `[插件日志]` 里一条 `SetGlobalServiceState` 都没有，只有「已注入 xxx」 | 设置进程里没被注入，或热点是由别的进程拉起的 | 看日志开头的“已注入”列表，缺哪个进程就补 `TetherMeReborn.plist` 的过滤器 |
+| 有 `共享上联 → utun7` 但客户端仍走蜂窝 IP | netrb 收下了字典却没据此建 NAT（iOS 16 可能自选上联），或包被代理 App 的规则直连 | 先把 Shadowrocket 切「全局路由 → 代理」再用客户端访问 `https://ip.sb` 复测；仍不行就是 netrb 侧限制 |
+| `toggletether on/restart` 无效、`SetGlobalServiceState 返回 非 0` | 沙盒终端没有 netrb 的 XPC 授权 | 改用「设置 → 个人热点」开关，插件注入在设置进程里，效果一样 |
+
+> 顺带一提：roothide 隐根下 `/var/mobile/Library/Logs` 对部分守护进程不可写，插件的日志会退到 `/var/mobile/Media/TetherMeReborn.log`、`/var/tmp/…`，最后还有偏好域里的 `lastLog` 键。用 Filza 可以直接看前两个文件。
 
 ## 4. 目录结构
 

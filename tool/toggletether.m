@@ -110,6 +110,12 @@ static NSString *readPref(NSString *key) {
     return [v isKindOfClass:[NSString class]] ? v : nil;
 }
 
+static BOOL readBoolPref(NSString *key, BOOL def) {
+    id v = loadPrefs()[key];
+    if (!v) return def;
+    return [v boolValue];
+}
+
 static void writePref(NSString *key, NSString *value) {
     NSMutableDictionary *d = loadPrefs();
     if (value) d[key] = value; else [d removeObjectForKey:key];
@@ -411,12 +417,26 @@ static void emitInterfaces(void) {
 }
 
 static void emitLogTail(void) {
-    emit(@"\n[插件日志末尾 100 行]\n");
+    emit(@"\n[插件日志]\n");
+    /* 插件除了写文件，还会把最后几十行镜像到偏好域的 lastLog 键。
+     * 沙盒终端读不到 /var/mobile，但读偏好是允许的，所以两条路都走。 */
     NSString *log = [NSString stringWithContentsOfFile:@"/var/mobile/Library/Logs/TetherMeReborn.log"
                                              encoding:NSUTF8StringEncoding error:NULL];
-    if (!log.length) { emit(@"  (无 /var/mobile/Library/Logs/TetherMeReborn.log)\n"); return; }
+    NSString *source = @"文件";
+    if (!log.length) {
+        log = readPref(@"lastLog");
+        source = @"偏好通道";
+    }
+    if (!log.length) {
+        emit(@"  （读不到日志：终端若为沙盒应用属正常；也可能插件没被注入）\n");
+        emit(@"  可到「设置 → 通用 → VPN与设备管理」看插件是否生效，或用 Filza 打开\n");
+        emit(@"  /var/mobile/Library/Logs/TetherMeReborn.log\n");
+        return;
+    }
     NSArray *lines = [log componentsSeparatedByString:@"\n"];
-    NSUInteger start = lines.count > 100 ? lines.count - 100 : 0;
+    NSUInteger start = lines.count > 60 ? lines.count - 60 : 0;
+    emit(@"  （来源：%@，共 %lu 行，显示最后 %lu 行）\n", source,
+         (unsigned long)lines.count, (unsigned long)(lines.count - start));
     for (NSUInteger k = start; k < lines.count; k++)
         if ([lines[k] length]) emit(@"  %@\n", lines[k]);
 }
@@ -428,15 +448,18 @@ static void handleDiag(void) {
     emit(@"uid = %d\n", geteuid());
 
     emit(@"\n[上联设置]\n");
-    emit(@"  sourceInterface = %@\n", readPref(@"sourceInterface") ?: @"(未设置)");
+    emit(@"  shareVPN        = %@（1.4.0 起的总开关，默认开）\n",
+         readBoolPref(@"shareVPN", YES) ? @"YES" : @"NO");
+    emit(@"  sourceInterface = %@\n", readPref(@"sourceInterface") ?: @"(未设置 → 自动 VPN)");
     emit(@"  customInterface = %@\n", readPref(@"customInterface") ?: @"(空)");
-    emit(@"  overrideSource  = %@\n", [loadPrefs()[@"overrideSource"] boolValue] ? @"YES" : @"NO");
+    emit(@"  overrideSource  = %@（旧开关，shareVPN 打开时忽略）\n",
+         readBoolPref(@"overrideSource", NO) ? @"YES" : @"NO");
     emit(@"  自动可选的隧道  = %@\n", pickVPNInterface() ?: @"(无)");
 
     emitInterfaces();
 
     NSString *def = defaultRouteInterface();
-    emit(@"\n[默认路由接口]\n  %@\n", def ?: @"(读不到)");
+    emit(@"\n[默认路由接口]\n  %@\n", def ?: @"(读不到，沙盒终端常见，不影响插件)");
 
     /* 逐个检查 utun/ppp 能不能当上联：netrb 必须有 IPv4 才能做 NAT 源 */
     emit(@"\n[隧道可用性]\n");
@@ -502,10 +525,36 @@ static int handleSourceCommand(int argc, char **argv) {
     return 0;
 }
 
+static int handleFix(void) {
+    NSMutableDictionary *d = loadPrefs();
+    d[@"enabled"] = @YES;
+    d[@"shareVPN"] = @YES;
+    d[@"sourceInterface"] = @"vpn";
+    [d removeObjectForKey:@"customInterface"];
+    savePrefs(d);
+
+    printf("已写入偏好：\n");
+    printf("  enabled         = YES\n");
+    printf("  shareVPN        = YES\n");
+    printf("  sourceInterface = vpn（自动检测）\n");
+    printf("  customInterface = 已清除\n");
+    printf("回读：shareVPN=%s  sourceInterface=%s\n",
+           readBoolPref(@"shareVPN", YES) ? "YES" : "NO",
+           readPref(@"sourceInterface").UTF8String ?: "(空)");
+    printf("\n下一步：\n");
+    printf("  1. 先连上 VPN，再到「设置 → 个人热点」把它关掉、再打开；\n");
+    printf("     （必须由设置进程发起，沙盒终端里的 toggletether 调 netrb 会被拒绝）\n");
+    printf("  2. 执行 toggletether diag，看 [插件日志] 里有没有「共享上联 → utunX」。\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc >= 2 && strcmp(argv[1], "source") == 0) {
             return handleSourceCommand(argc, argv);
+        }
+        if (argc >= 2 && strcmp(argv[1], "fix") == 0) {
+            return handleFix();
         }
         if (argc >= 2 && strcmp(argv[1], "diag") == 0) {
             handleDiag();
@@ -551,7 +600,7 @@ int main(int argc, char **argv) {
             if (destroy) destroy(client);
             return current == MIS_ON ? 0 : 1;
         } else {
-            fprintf(stderr, "用法: toggletether [on|off|restart [接口]|status|toggle|diag|source <ifname|vpn|default>]\n");
+            fprintf(stderr, "用法: toggletether [fix|on|off|restart [接口]|status|toggle|diag|source <ifname|vpn|default>]\n");
             if (destroy) destroy(client);
             return 64;
         }
@@ -582,7 +631,9 @@ int main(int argc, char **argv) {
 
         printf("SetGlobalServiceState 返回 %d，当前状态 %d（1023 = 开）\n", rc, after);
         if (want && after != MIS_ON) {
-            fprintf(stderr, "toggletether: 热点没有开起来。若上联是 VPN，先用 toggletether source default 回退排查\n");
+            fprintf(stderr,
+                    "toggletether: 热点没开起来。如果这个终端是沙盒应用，netrb 会直接拒绝，\n"
+                    "  请改用「设置 → 个人热点」开关（插件注入在设置进程里，照样会改写上联）。\n");
         }
 
         /* 同步 Wi-Fi 广播状态，与原版二进制行为一致。 */

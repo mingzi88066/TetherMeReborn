@@ -77,33 +77,76 @@ extern int sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp,
 #define TMR_DOMAIN CFSTR("com.tmr.tethermereborn")
 #define TMR_TAG    @"[TetherMeReborn]"
 
-/* 日志同时写系统日志和 /var/mobile/Library/Logs/TetherMeReborn.log，
- * 后者可以让 toggletether diag 一次性导出，省得用户去翻 Console。 */
-#define TMR_LOG_PATH @"/var/mobile/Library/Logs/TetherMeReborn.log"
+/* 日志有三条去向，因为不同的注入进程沙盒权限差别很大：
+ *   1. 系统日志（Console / log stream）
+ *   2. 若干候选文件，第一个能打开的就用它（Filza 可以直接看）
+ *   3. 偏好域里的 lastLog 键 —— 沙盒里的终端读不到 /var/mobile，
+ *      但 CFPreferences 读别的域是允许的，这是唯一稳定的回传通道。
+ *      toggletether diag 就是靠它把插件内部日志带出来的。 */
+static NSArray *TMRLogPaths(void) {
+    static NSArray *paths;
+    if (!paths) {
+        paths = @[
+            @"/var/mobile/Library/Logs/TetherMeReborn.log",
+            @"/var/mobile/Media/TetherMeReborn.log",
+            @"/var/tmp/TetherMeReborn.log",
+            @"/tmp/TetherMeReborn.log",
+        ];
+    }
+    return paths;
+}
 
 static void TMRWriteLogFile(NSString *msg) {
-    static int fd = -1;
-    static BOOL ready = NO;
-    if (!ready) {
-        ready = YES;
+    static int fd = -2;          /* -2 = 还没试过，-1 = 都打不开 */
+    if (fd == -2) {
         [[NSFileManager defaultManager] createDirectoryAtPath:@"/var/mobile/Library/Logs"
                                   withIntermediateDirectories:YES attributes:nil error:NULL];
-        struct stat st;
-        if (stat([TMR_LOG_PATH UTF8String], &st) == 0 && st.st_size > 512 * 1024) {
-            unlink([TMR_LOG_PATH UTF8String]);
+        fd = -1;
+        for (NSString *p in TMRLogPaths()) {
+            struct stat st;
+            if (stat(p.UTF8String, &st) == 0 && st.st_size > 512 * 1024) unlink(p.UTF8String);
+            int f = open(p.UTF8String, O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (f >= 0) { fd = f; break; }
         }
-        fd = open([TMR_LOG_PATH UTF8String], O_WRONLY | O_CREAT | O_APPEND, 0644);
     }
     if (fd < 0) return;
     NSString *line = [msg stringByAppendingString:@"\n"];
-    const char *c = [line UTF8String];
+    const char *c = line.UTF8String;
     if (c) write(fd, c, strlen(c));
 }
 
+static NSString *TMRProcTag(void) {
+    static NSString *tag;
+    if (!tag) {
+        tag = [NSString stringWithFormat:@"%@(%d)", [[NSProcessInfo processInfo] processName],
+                                          (int)getpid()];
+    }
+    return tag;
+}
+
+static NSMutableArray *gTMRRing;
+static CFAbsoluteTime gTMRLastMirror;
+
+static void TMRMirrorLog(NSString *line) {
+    if (!gTMRRing) gTMRRing = [NSMutableArray array];
+    [gTMRRing addObject:line];
+    while (gTMRRing.count > 80) [gTMRRing removeObjectAtIndex:0];
+
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (gTMRLastMirror > 0 && now - gTMRLastMirror < 1.0) return;
+    gTMRLastMirror = now;
+
+    NSString *joined = [gTMRRing componentsJoinedByString:@"\n"];
+    CFPreferencesSetValue(CFSTR("lastLog"), (__bridge CFStringRef)joined,
+                          TMR_DOMAIN, CFSTR("mobile"), kCFPreferencesAnyHost);
+    CFPreferencesAppSynchronize(TMR_DOMAIN);
+}
+
 #define TMRLOG(fmt, ...) do { \
-    NSString *__tmr_line = [NSString stringWithFormat:@"%@ " fmt, TMR_TAG, ##__VA_ARGS__]; \
+    NSString *__tmr_line = [NSString stringWithFormat:@"%@ %@ " fmt, TMR_TAG, TMRProcTag(), ##__VA_ARGS__]; \
     NSLog(@"%@", __tmr_line); \
     TMRWriteLogFile(__tmr_line); \
+    TMRMirrorLog(__tmr_line); \
 } while (0)
 
 /* ─────────────────────────  preferences  ───────────────────────── */
@@ -176,6 +219,16 @@ static BOOL TMRDebugEnabled(void) {
     static int cached = -1;
     if (cached < 0) cached = TMRBoolPref(CFSTR("debugLog"), NO) ? 1 : 0;
     return cached == 1;
+}
+
+/* 是否把热点上联改到 VPN 隧道。
+ * 1.4.0 起默认就开：这插件的核心用途就是「手机开着 VPN，热点设备直接借它出网」，
+ * 老版本要先在面板里打开「改写共享上联」再选来源，两步漏一步就完全不生效，
+ * 表现就是热点照旧走蜂窝 —— 用户排查了半天。现在不再需要额外开关。 */
+static BOOL TMRShareVPNEnabled(void) {
+    if (!TMRBoolPref(CFSTR("enabled"), YES)) return NO;
+    if (TMRBoolPref(CFSTR("shareVPN"), YES)) return YES;
+    return TMRBoolPref(CFSTR("overrideSource"), NO);   /* 兼容旧设置 */
 }
 
 /* ─────────────────────────  arch / symbol helpers  ───────────────────────── */
@@ -419,8 +472,8 @@ static BOOL TMRInterfaceIPv4(const char *name, in_addr_t *addr, in_addr_t *mask,
         if ((ntohl(a) >> 16) == 0xA9FE) continue;   /* link-local */
         *addr = a;
         in_addr_t m = i->ifa_netmask ? ((struct sockaddr_in *)i->ifa_netmask)->sin_addr.s_addr : 0;
-        /* 隧道接口没有正常掩码，netrb 需要 /32 才能把 NAT 源地址钉在本端 */
-        *mask = (m == 0 || TMRIsTunnel(name)) ? htonl(0xFFFFFFFF) : m;
+        /* 隧道接口常常没有掩码，给 /32；有的系统会给出真实掩码，那就照用 */
+        *mask = (m == 0) ? htonl(0xFFFFFFFF) : m;
         if (peer) {
             *peer = 0;
             if (i->ifa_dstaddr && i->ifa_dstaddr->sa_family == AF_INET)
@@ -524,24 +577,25 @@ static NSString *TMRResolveSource(void) {
               [NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (custom.length) return custom;
 
-    NSString *sel = TMRStrPref(CFSTR("sourceInterface"), @"pdp_ip0");
-    if ([sel isEqualToString:@"vpn"]) {
+    NSString *sel = TMRStrPref(CFSTR("sourceInterface"), @"vpn");
+    if (sel.length == 0 || [sel isEqualToString:@"vpn"] || [sel isEqualToString:@"auto"]) {
         NSString *picked = TMRPickVPNInterface();
-        if (!picked) {
-            TMRLOG(@"没有找到可用的 VPN 接口（utun*/ppp*），热点继续走原上联");
-        } else {
-            TMRLOG(@"自动检测到 VPN 接口 %@", picked);
-        }
+        if (!picked) TMRLOG(@"没有找到可用的 VPN 接口（utun*/ppp*），热点继续走原上联");
         return picked;
     }
-    return sel.length ? sel : nil;
+    return sel;
 }
 
-static void TMRDumpDict(CFDictionaryRef d) {
-    if (!d || CFGetTypeID(d) != CFDictionaryGetTypeID()) return;
-    if (!TMRBoolPref(CFSTR("debugLog"), NO)) return;
+/* 字典内容一律打出来：iOS 16 的 netrb 键名和 2015 年那版不一样，
+ * 这份日志是唯一能看清「真实键名」的地方。 */
+static void TMRDumpDict(CFDictionaryRef d, NSString *title) {
+    if (!d || CFGetTypeID(d) != CFDictionaryGetTypeID()) {
+        TMRLOG(@"%@：不是字典", title);
+        return;
+    }
     CFIndex n = CFDictionaryGetCount(d);
-    if (n <= 0) { TMRLOG(@"  （字典为空）"); return; }
+    TMRLOG(@"%@（%ld 项）", title, (long)n);
+    if (n <= 0 || n > 64) return;
     const void **keys = (const void **)calloc((size_t)n, sizeof(void *));
     const void **vals = (const void **)calloc((size_t)n, sizeof(void *));
     if (!keys || !vals) { free(keys); free(vals); return; }
@@ -549,66 +603,135 @@ static void TMRDumpDict(CFDictionaryRef d) {
     for (CFIndex i = 0; i < n; i++) {
         NSString *k = [NSString stringWithFormat:@"%@", (__bridge id)keys[i]];
         NSString *v = [NSString stringWithFormat:@"%@", (__bridge id)vals[i]];
-        TMRLOG(@"  %@ = %@", k, v);
+        if (v.length > 90) v = [[v substringToIndex:90] stringByAppendingString:@"…"];
+        TMRLOG(@"    %@ = %@", k, v);
     }
     free(keys);
     free(vals);
 }
 
+/* 值长得像「上联」接口名吗。只认蜂窝与隧道：pdp_ip0 / utun4 / ppp0 / ipsec0。
+ * 故意不认 bridge100 / ap1 / en0 —— 那些是共享侧的接口，跟着替换会把热点本体弄坏。 */
+static BOOL TMRLooksLikeIfaceName(NSString *s) {
+    if (![s isKindOfClass:[NSString class]] || s.length < 3 || s.length > 24) return NO;
+    const char *c = s.UTF8String;
+    if (!c) return NO;
+    static const char *pfx[] = { "pdp_ip", "utun", "ppp", "ipsec" };
+    for (size_t i = 0; i < sizeof(pfx) / sizeof(pfx[0]); i++) {
+        if (strncmp(c, pfx[i], strlen(pfx[i])) == 0) return YES;
+    }
+    return NO;
+}
+
+/*
+ * 上联改写。关键点：不假设键名。
+ *   1. 先找出字典里「原来的上联」字符串（通常是 pdp_ip0）和它的 IPv4 / 掩码；
+ *   2. 把所有等于这三者的字符串值换成目标接口的值 —— 键名叫什么都能命中；
+ *   3. 再补一份老 netrb 的标准键（interfaceName / interfaceAddress / …）。
+ * 改不出来就返回 NULL，让调用方原样透传，绝不因为改写失败把热点弄挂。
+ */
 static CFMutableDictionaryRef TMRRewriteUpstream(CFDictionaryRef dict) {
-    CFStringRef ifName = (CFStringRef)CFDictionaryGetValue(dict, CFSTR("interfaceName"));
-    if (ifName && CFGetTypeID(ifName) != CFStringGetTypeID()) ifName = NULL;
+    if (!dict || CFGetTypeID(dict) != CFDictionaryGetTypeID()) return NULL;
 
     NSString *want = TMRResolveSource();
     if (!want.length) return NULL;
-    if (ifName && [want isEqualToString:(__bridge NSString *)ifName]) return NULL;
-
-    if (!ifName) TMRLOG(@"netrb 字典里没有 interfaceName，由插件补上 %@", want);
 
     in_addr_t addr = 0, mask = 0, peer = 0;
-    if (!TMRInterfaceIPv4(want.UTF8String, &addr, &mask, &peer)) {
-        TMRLOG(@"共享上联 %@ 没有 IPv4 地址，保持 %@", want, (__bridge NSString *)ifName);
-        return NULL;
+    BOOL haveIPv4 = TMRInterfaceIPv4(want.UTF8String, &addr, &mask, &peer);
+    char ab[INET_ADDRSTRLEN] = "", mb[INET_ADDRSTRLEN] = "";
+    if (haveIPv4) {
+        struct in_addr ia = { addr }, im = { mask };
+        inet_ntop(AF_INET, &ia, ab, sizeof(ab));
+        inet_ntop(AF_INET, &im, mb, sizeof(mb));
+    } else {
+        TMRLOG(@"接口 %@ 没有 IPv4，只把接口名交给 netrb（NAT 可能失败）", want);
+    }
+
+    CFIndex n = CFDictionaryGetCount(dict);
+    const void **keys = NULL, **vals = NULL;
+    if (n > 0 && n <= 256) {
+        keys = (const void **)calloc((size_t)n, sizeof(void *));
+        vals = (const void **)calloc((size_t)n, sizeof(void *));
+        if (keys && vals) CFDictionaryGetKeysAndValues(dict, keys, vals);
+    }
+
+    NSString *oldIface = nil, *oldAddr = nil, *oldMask = nil;
+    for (CFIndex i = 0; keys && i < n; i++) {
+        if (CFGetTypeID(vals[i]) != CFStringGetTypeID()) continue;
+        NSString *s = (__bridge NSString *)vals[i];
+        if (TMRLooksLikeIfaceName(s) && ![s isEqualToString:want]) { oldIface = s; break; }
+    }
+    if (oldIface) {
+        in_addr_t oa = 0, om = 0, op = 0;
+        if (TMRInterfaceIPv4(oldIface.UTF8String, &oa, &om, &op)) {
+            struct in_addr x = { oa }, y = { om };
+            char b1[INET_ADDRSTRLEN] = "", b2[INET_ADDRSTRLEN] = "";
+            inet_ntop(AF_INET, &x, b1, sizeof(b1));
+            inet_ntop(AF_INET, &y, b2, sizeof(b2));
+            oldAddr = @(b1);
+            oldMask = @(b2);
+        }
     }
 
     CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(NULL, 0, dict);
-    if (!m) return NULL;
+    if (!m) { free(keys); free(vals); return NULL; }
 
+    BOOL changed = NO;
+    for (CFIndex i = 0; keys && i < n; i++) {
+        if (CFGetTypeID(vals[i]) != CFStringGetTypeID()) continue;
+        NSString *s = (__bridge NSString *)vals[i];
+        NSString *rep = nil;
+        if (oldIface && [s isEqualToString:oldIface]) {
+            rep = want;
+        } else if (oldAddr && [s isEqualToString:oldAddr] && haveIPv4) {
+            rep = @(ab);
+        } else if (oldMask && [s isEqualToString:oldMask] && haveIPv4) {
+            rep = @(mb);
+        } else if (TMRLooksLikeIfaceName(s) && ![s isEqualToString:want]) {
+            rep = want;
+        }
+        if (rep) {
+            CFDictionarySetValue(m, keys[i], (__bridge CFStringRef)rep);
+            changed = YES;
+            TMRLOG(@"  改键 %@：%@ → %@", (__bridge id)keys[i], s, rep);
+        }
+    }
+    free(keys);
+    free(vals);
+
+    /* 标准键兜底。老版 netrb 认这四个；新版键名不明时多给几个常见写法，
+     * 不认识的键 netrb 会忽略。 */
     CFDictionarySetValue(m, CFSTR("interfaceName"), (__bridge CFStringRef)want);
+    if (!oldIface) {
+        CFDictionarySetValue(m, CFSTR("InterfaceName"), (__bridge CFStringRef)want);
+        if (haveIPv4) {
+            CFDictionarySetValue(m, CFSTR("InterfaceAddress"), (__bridge CFStringRef)@(ab));
+        }
+    }
+    if (haveIPv4) {
+        CFDictionarySetValue(m, CFSTR("interfaceAddress"), (__bridge CFStringRef)@(ab));
+        CFDictionarySetValue(m, CFSTR("interfaceMask"), (__bridge CFStringRef)@(mb));
+        CFDictionarySetValue(m, CFSTR("networkMask"), (__bridge CFStringRef)@(mb));
+    }
 
-    NSString *addrStr = [NSString stringWithUTF8String:inet_ntoa(*(struct in_addr *)&addr)];
-    NSString *maskStr = [NSString stringWithUTF8String:inet_ntoa(*(struct in_addr *)&mask)];
-    if (addrStr) CFDictionarySetValue(m, CFSTR("interfaceAddress"), (__bridge CFStringRef)addrStr);
-    if (maskStr) {
-        CFDictionarySetValue(m, CFSTR("interfaceMask"), (__bridge CFStringRef)maskStr);
-        CFDictionarySetValue(m, CFSTR("networkMask"), (__bridge CFStringRef)maskStr);
-    }
-    if (TMRIsTunnel(want.UTF8String)) {
-        TMRLOG(@"共享上联改写：%@ → %@ (%@/%@)，客户端流量将经 VPN 出网",
-               (__bridge NSString *)ifName, want, addrStr, maskStr);
-    } else {
-        TMRLOG(@"共享上联改写：%@ → %@ (%@/%@)",
-               (__bridge NSString *)ifName, want, addrStr, maskStr);
-    }
+    TMRLOG(@"共享上联 → %@%@（原上联 %@，命中 %s）", want,
+           haveIPv4 ? [NSString stringWithFormat:@" %s/%s", ab, mb] : @"（无 IPv4）",
+           oldIface ?: @"未知", changed ? "是" : "否");
     return m;
 }
 
 static int tmr_setGlobalServiceState(void *client, int state, CFDictionaryRef dict) {
-    TMRLOG(@"SetGlobalServiceState: state=%d 进程=%@ dict=%p", state,
-           [[NSProcessInfo processInfo] processName], dict);
-    TMRDumpDict(dict);
+    TMRLOG(@"SetGlobalServiceState：state=%d dict=%p", state, dict);
+    TMRDumpDict(dict, @"原始字典");
 
     CFMutableDictionaryRef rewritten = NULL;
-    if (dict && CFGetTypeID(dict) == CFDictionaryGetTypeID() &&
-        TMRBoolPref(CFSTR("overrideSource"), NO) &&
-        state == 1023) {
+    if (dict && CFGetTypeID(dict) == CFDictionaryGetTypeID() && TMRShareVPNEnabled()) {
         rewritten = TMRRewriteUpstream(dict);
+        if (rewritten) TMRDumpDict(rewritten, @"改写后字典");
     }
     int r = tmr_origNETRBSetState ? tmr_origNETRBSetState(client, state, rewritten ?: dict) : -1;
-    if (rewritten) {
-        TMRLOG(@"netrb 接受改写后的字典，返回 %d（0 = 成功）", r);
-        CFRelease(rewritten);
-    }
+    TMRLOG(@"netrb 返回 %d（0 一般为成功）%@", r, rewritten ? @"，已使用改写后的字典" : @"，使用原字典");
+    if (rewritten) CFRelease(rewritten);
     return r;
 }
 
@@ -725,7 +848,8 @@ static void TMRImageAdded(const struct mach_header *mh, intptr_t slide) {
 __attribute__((constructor)) static void TMRInit(void) {
     @autoreleasepool {
         NSString *proc = TMRProcessName();
-        TMRLOG(@"已注入 %@", proc);
+        TMRLOG(@"已注入 %@（uid=%d, pid=%d），shareVPN=%d", proc, (int)geteuid(), (int)getpid(),
+               TMRShareVPNEnabled() ? 1 : 0);
 
         _dyld_register_func_for_add_image(TMRImageAdded);
 
