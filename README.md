@@ -156,6 +156,21 @@ toggletether restart           # 关掉再开，让改动生效
 [TetherMeReborn] 共享上联改写：pdp_ip0 → utun3 (10.8.0.2/255.255.255.255)，客户端流量将经 VPN 出网
 ```
 
+### 3.4 用 Shadowrocket / Clash 这类代理 App 时的注意点
+
+这类 App 用的是 `NEPacketTunnelProvider`（一个 `utun` 隧道 + 用户态代理），和 IKEv2 那类内核 VPN 不是一回事：
+
+- **隧道是真实的 utun 接口**，把热点上联指过去，包就会进到 App 里被处理，原理上成立；
+- **但分流规则照旧生效**。默认配置里通常有 `GEOIP,CN,DIRECT` + `FINAL,PROXY`，所以访问国内站点看到的是运营商 IP，这不是没走隧道，而是被规则判成直连了。判断方法：把 Shadowrocket 的「全局路由」切到 **代理**，再从热点客户端访问 `https://ip.sb`，出口 IP 变成节点 IP 就说明链路通了。
+
+排查顺序（每条都有对应日志/输出）：
+
+| 现象 | 含义 | 处理 |
+| --- | --- | --- |
+| `pfctl -a com.apple.internet-sharing -sr` 里 `nat on` 还是 `pdp_ip0` | netrb 没用我们给的上联 | 换 `toggletether restart` 让它自己下发字典（1.2.2 起） |
+| `nat on utun4`，客户端仍走蜂窝 IP | 包进了隧道但被规则直连，或 App 丢弃了非本机来源的包 | 先切全局代理复测；仍不行就是 App 侧限制 |
+| 日志里 `SetGlobalServiceState` 一次都没有 | tweak 没注进调用方 | 看 `diag` 的进程与日志段 |
+
 ## 4. 目录结构
 
 ```

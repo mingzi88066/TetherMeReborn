@@ -18,6 +18,7 @@
 			<string>BTServer</string>
 			<string>UserEventAgent</string>
 			<string>wifid</string>
+			<string>sharingd</string>
 		</array>
 		<key>Mode</key>
 		<string>Any</string>

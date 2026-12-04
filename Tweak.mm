@@ -39,6 +39,23 @@
 #define TMR_RTAX_NETMASK  2
 #define TMR_RTAX_MAX      7
 
+struct tmr_rt_metrics {
+    uint32_t rmx_locks;
+    uint32_t rmx_mtu;
+    uint32_t rmx_hopcount;
+    int32_t  rmx_expire;
+    uint32_t rmx_recvpipe;
+    uint32_t rmx_sendpipe;
+    uint32_t rmx_ssthresh;
+    uint32_t rmx_rtt;
+    uint32_t rmx_rttvar;
+    uint32_t rmx_pksent;
+    uint32_t rmx_state;
+    uint32_t rmx_filler[3];
+};
+
+/* 必须与内核里的 rt_msghdr 完全同构：sockaddr 紧跟在 rtm_rmx 之后，
+ * 少了这个字段就会把地址解析到 rmx 里，读到的接口名全是垃圾。 */
 struct tmr_rt_msghdr {
     u_short  rtm_msglen;
     u_char   rtm_version;
@@ -51,6 +68,7 @@ struct tmr_rt_msghdr {
     int      rtm_errno;
     int      rtm_use;
     uint32_t rtm_inits;
+    struct tmr_rt_metrics rtm_rmx;
 };
 
 extern int sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp,
@@ -92,6 +110,26 @@ static void TMRWriteLogFile(NSString *msg) {
 
 static BOOL TMRBoolPref(CFStringRef key, BOOL def);
 
+/* 偏好存放在 mobile 用户的域里（设置面板、toggletether 都往那儿写），而
+ * misd / CommCenter 以 root 运行。只用 kCFPreferencesCurrentUser 会读到
+ * root 的空域，导致 overrideSource 永远被当成 NO —— 改写悄悄失效。
+ * 这里依次尝试 root 域、全局域、mobile 域，最后直接读 plist 文件兜底。 */
+static CFPropertyListRef TMRPrefFromFile(CFStringRef key) {
+    static NSString *paths[2];
+    static BOOL inited = NO;
+    if (!inited) {
+        inited = YES;
+        paths[0] = @"/var/mobile/Library/Preferences/com.tmr.tethermereborn.plist";
+        paths[1] = @"/var/jb/var/mobile/Library/Preferences/com.tmr.tethermereborn.plist";
+    }
+    for (int i = 0; i < 2; i++) {
+        NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:paths[i]];
+        id v = d[(__bridge NSString *)key];
+        if (v) return (CFPropertyListRef)CFBridgingRetain(v);
+    }
+    return NULL;
+}
+
 static CFPropertyListRef TMRPrefCopy(CFStringRef key) {
     CFPropertyListRef v = CFPreferencesCopyValue(key, TMR_DOMAIN,
                                                  kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
@@ -99,6 +137,11 @@ static CFPropertyListRef TMRPrefCopy(CFStringRef key) {
         v = CFPreferencesCopyValue(key, TMR_DOMAIN,
                                    kCFPreferencesAnyUser, kCFPreferencesAnyHost);
     }
+    if (!v) {
+        v = CFPreferencesCopyValue(key, TMR_DOMAIN,
+                                   CFSTR("mobile"), kCFPreferencesAnyHost);
+    }
+    if (!v) v = TMRPrefFromFile(key);
     return v;
 }
 
@@ -514,11 +557,13 @@ static void TMRDumpDict(CFDictionaryRef d) {
 
 static CFMutableDictionaryRef TMRRewriteUpstream(CFDictionaryRef dict) {
     CFStringRef ifName = (CFStringRef)CFDictionaryGetValue(dict, CFSTR("interfaceName"));
-    if (!ifName || CFGetTypeID(ifName) != CFStringGetTypeID()) return NULL;
+    if (ifName && CFGetTypeID(ifName) != CFStringGetTypeID()) ifName = NULL;
 
     NSString *want = TMRResolveSource();
     if (!want.length) return NULL;
-    if ([want isEqualToString:(__bridge NSString *)ifName]) return NULL;
+    if (ifName && [want isEqualToString:(__bridge NSString *)ifName]) return NULL;
+
+    if (!ifName) TMRLOG(@"netrb 字典里没有 interfaceName，由插件补上 %@", want);
 
     in_addr_t addr = 0, mask = 0, peer = 0;
     if (!TMRInterfaceIPv4(want.UTF8String, &addr, &mask, &peer)) {
@@ -560,7 +605,10 @@ static int tmr_setGlobalServiceState(void *client, int state, CFDictionaryRef di
         rewritten = TMRRewriteUpstream(dict);
     }
     int r = tmr_origNETRBSetState ? tmr_origNETRBSetState(client, state, rewritten ?: dict) : -1;
-    if (rewritten) CFRelease(rewritten);
+    if (rewritten) {
+        TMRLOG(@"netrb 接受改写后的字典，返回 %d（0 = 成功）", r);
+        CFRelease(rewritten);
+    }
     return r;
 }
 
