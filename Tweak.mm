@@ -333,15 +333,15 @@ static CFMutableDictionaryRef TMRRewriteUpstream(CFDictionaryRef dict) {
     CFStringRef newName = (__bridge CFStringRef)want;
     CFDictionarySetValue(m, CFSTR("interfaceName"), newName);
 
-    CFStringRef a = (__bridge CFStringRef)[NSString stringWithUTF8String:inet_ntoa(*(struct in_addr *)&addr)];
-    CFStringRef mk = (__bridge CFStringRef)[NSString stringWithUTF8String:inet_ntoa(*(struct in_addr *)&mask)];
-    if (a) CFDictionarySetValue(m, CFSTR("interfaceAddress"), a);
-    if (mk) {
-        CFDictionarySetValue(m, CFSTR("interfaceMask"), mk);
-        CFDictionarySetValue(m, CFSTR("networkMask"), mk);
+    NSString *addrStr = [NSString stringWithUTF8String:inet_ntoa(*(struct in_addr *)&addr)];
+    NSString *maskStr = [NSString stringWithUTF8String:inet_ntoa(*(struct in_addr *)&mask)];
+    if (addrStr) CFDictionarySetValue(m, CFSTR("interfaceAddress"), (__bridge CFStringRef)addrStr);
+    if (maskStr) {
+        CFDictionarySetValue(m, CFSTR("interfaceMask"), (__bridge CFStringRef)maskStr);
+        CFDictionarySetValue(m, CFSTR("networkMask"), (__bridge CFStringRef)maskStr);
     }
     TMRLOG(@"share-from override: %@ -> %@ (%@/%@)",
-           (__bridge NSString *)ifName, want, (__bridge NSString *)a, (__bridge NSString *)mk);
+           (__bridge NSString *)ifName, want, addrStr, maskStr);
     return m;
 }
 
