@@ -8,8 +8,6 @@
 		<string>PSLinkCell</string>
 		<key>label</key>
 		<string>TetherMe Reborn</string>
-		<key>icon</key>
-		<string>TetherMeReborn.png</string>
 	</dict>
 	<key>title</key>
 	<string>TetherMe Reborn</string>

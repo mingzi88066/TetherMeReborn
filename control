@@ -6,4 +6,4 @@ Description: Modern (iOS 15-17, roothide/rootless) reimplementation of TetherMe:
 Maintainer: TetherMe Reborn
 Author: TetherMe Reborn
 Section: Tweaks
-Depends: firmware (>= 15.0), mobilesubstrate
+Depends: firmware (>= 15.0), mobilesubstrate | ellekit
