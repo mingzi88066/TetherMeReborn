@@ -216,6 +216,7 @@ static const char *netrbKey(const char *sym, const char *fallback) {
     return (slot && *slot) ? *slot : fallback;
 }
 
+static xpc_object_t buildInterfaceParam(NSString *ifname, NSString **usedOut) __attribute__((unused));
 static xpc_object_t buildInterfaceParam(NSString *ifname, NSString **usedOut) {
     if (!ifname.length) return NULL;
     in_addr_t addr = 0, mask = 0, peer = 0;
@@ -592,7 +593,8 @@ int main(int argc, char **argv) {
         NETRBClientCreate_t create = (NETRBClientCreate_t)find("_NETRBClientCreate", framework);
         NETRBSetState_t setState = (NETRBSetState_t)find("_NETRBClientSetGlobalServiceState", framework);
         NETRBGetState_t getState = (NETRBGetState_t)find("_NETRBClientGetGlobalServiceState", framework);
-        NETRBStartService_t startService = (NETRBStartService_t)find("_NETRBClientStartService", framework);
+        NETRBStartService_t startService __attribute__((unused)) =
+            (NETRBStartService_t)find("_NETRBClientStartService", framework);
         NETRBDestroy_t destroy = (NETRBDestroy_t)find("_NETRBClientDestroy", framework);
 
         if (!create || !setState) {
@@ -633,11 +635,9 @@ int main(int argc, char **argv) {
             return 64;
         }
 
-        NSString *used = nil;
         NSString *wantIf = want ? resolveSource(explicitIf) : nil;
-        xpc_object_t param = want ? buildInterfaceParam(wantIf, &used) : NULL;
-        if (used) {
-            printf("上联接口：%s（NAT 出口走这里）\n", used.UTF8String);
+        if (wantIf) {
+            printf("上联接口：%s（插件会在系统 StartService 时换过去）\n", wantIf.UTF8String);
         } else if (want) {
             printf("上联接口：netrb 默认（pdp_ip0）\n");
         }
@@ -649,19 +649,17 @@ int main(int argc, char **argv) {
             sleep(3);
         }
         rc = setState ? setState(client, want ? MIS_ON : MIS_OFF) : false;
-        if (want && used && startService) {
-            char nm[16] = {0};
-            strlcpy(nm, used.UTF8String, sizeof(nm));
-            bool ok = startService(client, nm, 201 /* 共享 */, 300 /* 默认桥 */, param);
-            printf("StartService(%s, 201, 300) 返回 %s\n", nm, ok ? "true" : "false");
-        }
-        if (param) xpc_release(param);
+
+        /* 这里不再自己调 StartService：一个 client 只能 start 一次，而且
+         * interfaceParam 是「共享侧接口」的描述（DeviceType/DHCP 池），不是上联。
+         * 上联由插件在系统调用 StartService 时替换。 */
 
         /* 以读回来的状态为准：rc 的语义在不同 iOS 上不一致 */
         int after = -1, reason2 = 0;
         if (getState) { after = 0; getState(client, &after, &reason2); }
 
         printf("SetGlobalServiceState 返回 %s，当前状态 %d（1023 = 开）\n", rc ? "true" : "false", after);
+        printf("当前外部接口：%s\n", netrbExtName().UTF8String ?: "(读不到)");
         if (want && after != MIS_ON) {
             fprintf(stderr,
                     "toggletether: 热点没开起来。如果这个终端是沙盒应用，netrb 会直接拒绝，\n"

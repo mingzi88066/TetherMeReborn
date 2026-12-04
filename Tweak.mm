@@ -21,6 +21,7 @@ typedef void *xpc_object_t;
 extern xpc_object_t xpc_dictionary_create(const void *keys, const void *values, size_t count);
 extern xpc_object_t xpc_dictionary_create_copy(xpc_object_t dict);
 extern void xpc_dictionary_set_string(xpc_object_t dict, const char *key, const char *value);
+extern void xpc_dictionary_set_int64(xpc_object_t dict, const char *key, int64_t value);
 extern char *xpc_copy_description(xpc_object_t object);
 extern void xpc_release(xpc_object_t object);
 extern void xpc_retain(xpc_object_t object);
@@ -474,6 +475,8 @@ static BOOL TMRIsTunnel(const char *n) {
     return n && (strncmp(n, "utun", 4) == 0 || strncmp(n, "ppp", 3) == 0);
 }
 
+static BOOL TMRInterfaceIPv4(const char *name, in_addr_t *addr, in_addr_t *mask, in_addr_t *peer)
+    __attribute__((unused));
 static BOOL TMRInterfaceIPv4(const char *name, in_addr_t *addr, in_addr_t *mask, in_addr_t *peer) {
     struct ifaddrs *ifs = NULL, *i;
     BOOL ok = NO;
@@ -623,27 +626,20 @@ static const char *TMRNetrbKey(const char *sym, const char *fallback) {
     return (slot && *slot) ? *slot : fallback;
 }
 
-/* 给外部接口造一份 interfaceParam。
+/* interfaceParam 描述的是**共享侧（内部）接口**：DeviceType、InterfaceName、
+ * StartAddress/EndAddress（172.20.10.x 的 DHCP 池）、NetworkMask、NatType。
+ * 上联不在这里，上联是 extName。
  *
- * 系统自己拉起热点时会给一份完整字典（含 startAddress/endAddress 这个
- * 172.20.10.x 的 DHCP 池），这时只在副本上换接口相关字段，DHCP 池原样保留——
- * 这正是原版那六个键（interfaceName/interfaceAddress/interfaceMask/
- * networkMask/startAddress/endAddress）的用法：改上联，不动地址池。
- * 没有原始字典时只填接口名和掩码，让 netrb 自己取默认池。 */
-static xpc_object_t TMRMakeInterfaceParam(NSString *ifname, xpc_object_t base) {
-    in_addr_t a = 0, m = 0, p = 0;
-    if (!TMRInterfaceIPv4(ifname.UTF8String, &a, &m, &p)) return NULL;
-    char mb[INET_ADDRSTRLEN] = "";
-    struct in_addr im = { m };
-    inet_ntop(AF_INET, &im, mb, sizeof(mb));
-
-    xpc_object_t d = base ? xpc_dictionary_create_copy(base)
-                          : xpc_dictionary_create(NULL, NULL, 0);
+ * 所以：系统传进来的字典**一个字都不要动**，原样透传。1.5/1.6 自己造了一份
+ * 只有名字+掩码的字典，服务端第一道校验就是 "device type is incorrect"，
+ * 直接拒掉——这就是 StartService 一直返回 false 的原因。 */
+static xpc_object_t TMRMinimalInterfaceParam(void) {
+    xpc_object_t d = xpc_dictionary_create(NULL, NULL, 0);
     if (!d) return NULL;
-    xpc_dictionary_set_string(d, TMRNetrbKey("netrbClientInterfaceName", "InterfaceName"),
-                              ifname.UTF8String);
-    xpc_dictionary_set_string(d, TMRNetrbKey("netrbClientInterfaceNetworkMask", "NetworkMask"),
-                              mb);
+    xpc_dictionary_set_int64(d, TMRNetrbKey("netrbClientDeviceType", "DeviceType"),
+                             3 /* NETRB_DEVTYPE_AIRPORT */);
+    xpc_dictionary_set_int64(d, TMRNetrbKey("netrbClientNatType", "NatType"),
+                             501 /* 非 500，避开 NAT66 的 DNS64/RA 参数校验 */);
     return d;
 }
 
@@ -665,29 +661,12 @@ static void TMRLogExtName(void *client) {
            ok && cur[0] ? cur : "(空)", ok ? "true" : "false");
 }
 
-/* 把已经在跑的热点重新指到隧道上。SetGlobalServiceState 只负责开关，
- * 上联只能在 StartService 里给 —— 这就是 TetherMe 当年真正做的事。 */
+/* 一个 netrb client 只能 start 一次（服务端会记 "client already started a
+ * service"），所以「先关热点状态、事后拿同一个 client 重指」这条路走不通。
+ * 真正的机会只有一处：系统自己调 StartService 的那一瞬——见 tmr_startService。 */
 static void TMRRepointUpstream(void *client) {
-    if (!tmr_origNETRBStartService) {
-        TMRLOG(@"本进程没有 StartService，无法指定上联");
-        return;
-    }
-    NSString *want = TMRResolveSource();
-    if (!want.length || !TMRIsTunnel(want.UTF8String)) return;
-
-    char name[16] = {0};
-    strlcpy(name, want.UTF8String, sizeof(name));
-
-    xpc_object_t param = TMRMakeInterfaceParam(want, NULL);
-    TMRDumpXPC(param, @"StartService 参数");
-    bool ok = tmr_origNETRBStartService(client, name, 201 /* 共享 */, 300 /* 默认桥 */, param);
-    TMRLOG(@"StartService(%s, 201, 300) → %s", name, ok ? "true" : "false");
-    if (!ok) {
-        bool ok2 = tmr_origNETRBStartService(client, name, 201, 300, NULL);
-        TMRLOG(@"StartService 不带参数重试 → %s", ok2 ? "true" : "false");
-    }
-    if (param) xpc_release(param);
-    TMRLogExtName(client);
+    (void)client;
+    TMRLOG(@"热点已开，等系统调 StartService 时再换（事后重指会被 netrb 拒绝）");
 }
 
 static bool tmr_setGlobalServiceState(void *client, int state) {
@@ -718,11 +697,20 @@ static bool tmr_startService(void *client, char *extName, int opMode, int bridge
 
     char name[16] = {0};
     strlcpy(name, want.UTF8String, sizeof(name));
-    xpc_object_t p2 = TMRMakeInterfaceParam(want, param);
-    bool r = tmr_origNETRBStartService(client, name, opMode, bridgeType, p2 ?: param);
-    TMRLOG(@"StartService 改写：%@ → %@，返回 %s", cur, want, r ? "true" : "false");
+
+    /* 内部接口字典原样透传，只换外部接口名。 */
+    xpc_object_t p2 = param ? NULL : TMRMinimalInterfaceParam();
+    bool r = tmr_origNETRBStartService(client, name, opMode, bridgeType, param ?: p2);
+    TMRLOG(@"StartService 改写：%@ → %@（opMode=%d bridge=%d），返回 %s",
+           cur, want, opMode, bridgeType, r ? "true" : "false");
+    if (r) {
+        TMRLogExtName(client);
+    } else {
+        /* 隧道被拒就退回系统原本的上联，别把热点弄挂 */
+        bool back = tmr_origNETRBStartService(client, extName, opMode, bridgeType, param);
+        TMRLOG(@"隧道被拒，回退原上联 %@ → %s", cur, back ? "true" : "false");
+    }
     if (p2) xpc_release(p2);
-    TMRLogExtName(client);
     return r;
 }
 

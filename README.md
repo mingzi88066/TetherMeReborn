@@ -6,6 +6,21 @@ TetherMe（`net.tetherme.tetherme8` 2.1.1，作者 Sam Bingner）的现代重实
 >
 > 原版逐条反汇编记录见 **[docs/reverse-2.1.1.md](docs/reverse-2.1.1.md)**（`toggleTether` 六个函数的完整还原、注入范围、上联字典的六个键、设置面板的 `MISManager` / `_shareFrom`）。
 
+## 1.7.0：找到 StartService 一直失败的原因了
+
+对着 iOS 17.6.1 的 Netrb 反编译（[docs/netrb-ios17.md](docs/netrb-ios17.md)）逐条核对参数校验，1.5/1.6 的 `StartService` 从来就不可能成功：
+
+| 服务端校验 | 我们传的 | 结果 |
+| --- | --- | --- |
+| `interfaceParam` 必须含 `DeviceType`（< 7） | 只给了 `InterfaceName` + `NetworkMask` | `device type is incorrect`，直接拒 |
+| 非 AUTH 类型还必须含有效的 `InterfaceName` | 有 | 过 |
+| `natType` 缺省时 201→500，要求 NAT66 参数 | 没传 | 即使过了上一关也会挂 |
+| 一个 client 只能 `start` 一次 | 开关后又重指 | `client already started a service` |
+
+更关键的认知纠正：**`interfaceParam` 描述的是「共享侧（内部）接口」**——`DeviceType`、`StartAddress`/`EndAddress`（172.20.10.x 的 DHCP 池）、`NetworkMask`、`NatType`，**不是上联**。上联是 `extName`。
+
+所以 1.7.0 只做一件事：系统调 `StartService(client, "pdp_ip0", 200, 300, param)` 时，把 `extName` 换成 `utunN`，`param` 一个字不动；隧道被拒就立刻用原 `extName` 重调，保证热点不会起不来。事后重指整段删掉（不可能成功）。
+
 ## 1.6.0：按原版的做法改上联，并让它可证伪
 
 反汇编原版的 `toggleTether` 后确认：`SetGlobalServiceState` 调用点只有 `x0=client`、`w1=state`，`x2` 从未被写——两个参数，实锤。改上联只能是 `StartService`。1.6.0 修正两处：
