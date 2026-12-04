@@ -631,10 +631,12 @@ static BOOL TMRLooksLikeIfaceName(NSString *s) {
  * 改不出来就返回 NULL，让调用方原样透传，绝不因为改写失败把热点弄挂。
  */
 static CFMutableDictionaryRef TMRRewriteUpstream(CFDictionaryRef dict) {
-    if (!dict || CFGetTypeID(dict) != CFDictionaryGetTypeID()) return NULL;
+    if (dict && CFGetTypeID(dict) != CFDictionaryGetTypeID()) return NULL;
 
     NSString *want = TMRResolveSource();
     if (!want.length) return NULL;
+    /* dict 为 NULL 表示调用方让 netrb 用默认上联：这时只有确实是隧道才值得插手 */
+    if (!dict && !TMRIsTunnel(want.UTF8String)) return NULL;
 
     in_addr_t addr = 0, mask = 0, peer = 0;
     BOOL haveIPv4 = TMRInterfaceIPv4(want.UTF8String, &addr, &mask, &peer);
@@ -647,7 +649,7 @@ static CFMutableDictionaryRef TMRRewriteUpstream(CFDictionaryRef dict) {
         TMRLOG(@"接口 %@ 没有 IPv4，只把接口名交给 netrb（NAT 可能失败）", want);
     }
 
-    CFIndex n = CFDictionaryGetCount(dict);
+    CFIndex n = dict ? CFDictionaryGetCount(dict) : 0;
     const void **keys = NULL, **vals = NULL;
     if (n > 0 && n <= 256) {
         keys = (const void **)calloc((size_t)n, sizeof(void *));
@@ -673,7 +675,10 @@ static CFMutableDictionaryRef TMRRewriteUpstream(CFDictionaryRef dict) {
         }
     }
 
-    CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(NULL, 0, dict);
+    CFMutableDictionaryRef m = dict
+        ? CFDictionaryCreateMutableCopy(NULL, 0, dict)
+        : CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+                                    &kCFTypeDictionaryValueCallBacks);
     if (!m) { free(keys); free(vals); return NULL; }
 
     BOOL changed = NO;
@@ -724,12 +729,22 @@ static int tmr_setGlobalServiceState(void *client, int state, CFDictionaryRef di
     TMRLOG(@"SetGlobalServiceState：state=%d dict=%p", state, dict);
     TMRDumpDict(dict, @"原始字典");
 
+    BOOL isDict = dict && CFGetTypeID(dict) == CFDictionaryGetTypeID();
     CFMutableDictionaryRef rewritten = NULL;
-    if (dict && CFGetTypeID(dict) == CFDictionaryGetTypeID() && TMRShareVPNEnabled()) {
-        rewritten = TMRRewriteUpstream(dict);
+    /* 调用方很可能直接传 NULL（让 netrb 自己选上联）。这种情况自己合成一份，
+     * 但只用隧道合成，且 netrb 拒绝时立刻回退成原样调用，绝不把热点弄挂。 */
+    if (TMRShareVPNEnabled() && (isDict || (!dict && state == 1023))) {
+        rewritten = TMRRewriteUpstream(isDict ? dict : NULL);
         if (rewritten) TMRDumpDict(rewritten, @"改写后字典");
     }
     int r = tmr_origNETRBSetState ? tmr_origNETRBSetState(client, state, rewritten ?: dict) : -1;
+    if (rewritten && r != 0) {
+        TMRLOG(@"netrb 拒绝了改写后的字典（返回 %d），回退原样再调一次", r);
+        r = tmr_origNETRBSetState ? tmr_origNETRBSetState(client, state, dict) : -1;
+        TMRLOG(@"回退后 netrb 返回 %d", r);
+        CFRelease(rewritten);
+        return r;
+    }
     TMRLOG(@"netrb 返回 %d（0 一般为成功）%@", r, rewritten ? @"，已使用改写后的字典" : @"，使用原字典");
     if (rewritten) CFRelease(rewritten);
     return r;
