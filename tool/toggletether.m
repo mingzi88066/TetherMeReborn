@@ -27,6 +27,7 @@
 #import <sys/stat.h>
 #import <ifaddrs.h>
 #import <net/if.h>
+#import <net/if_dl.h>
 #import <netinet/in.h>
 #import <arpa/inet.h>
 
@@ -192,18 +193,21 @@ static CFDictionaryRef buildUpstreamDict(NSString *explicitName, NSString **used
     NSString *want = resolveSource(explicitName);
     if (!want.length) return NULL;
 
-    in_addr_t addr = 0, mask = 0, peer = 0;
-    if (!interfaceIPv4(want.UTF8String, &addr, &mask, &peer)) {
-        fprintf(stderr, "toggletether: 接口 %s 没有 IPv4 地址，仍按默认上联开热点\n",
-                want.UTF8String);
-        return NULL;
-    }
-
     CFMutableDictionaryRef d = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
                                                          &kCFTypeDictionaryKeyCallBacks,
                                                          &kCFTypeDictionaryValueCallBacks);
     if (!d) return NULL;
     CFDictionarySetValue(d, CFSTR("interfaceName"), (__bridge CFStringRef)want);
+
+    in_addr_t addr = 0, mask = 0, peer = 0;
+    if (!interfaceIPv4(want.UTF8String, &addr, &mask, &peer)) {
+        /* 没有 IPv4 也照样把接口名交给 netrb，让它自己取地址；
+         * 有些隧道只有 IPv6，netrb 可能仍然接受。成败看读回的状态。 */
+        fprintf(stderr, "toggletether: 警告——接口 %s 没有 IPv4 地址，只能把接口名交给 netrb\n",
+                want.UTF8String);
+        if (usedOut) *usedOut = want;
+        return d;
+    }
 
     char abuf[INET_ADDRSTRLEN] = "0.0.0.0", mbuf[INET_ADDRSTRLEN] = "0.0.0.0";
     inet_ntop(AF_INET, &addr, abuf, sizeof(abuf));
@@ -222,8 +226,31 @@ static CFDictionaryRef buildUpstreamDict(NSString *explicitName, NSString **used
 
 /* ─────────────────────── 诊断 ─────────────────────── */
 
-static NSString *const kDiagPath = @"/var/mobile/Library/Logs/TetherMeReborn-diag.txt";
+/* 这台机器上 popen/fork 被挡、/var/mobile/Library/Logs 对 mobile 不可写，
+ * 所以诊断全部改成进程内实现，产物写到用户自己有权限的目录。 */
+static NSString *gDiagPath = nil;
 static NSMutableString *gDiag = nil;
+
+static NSString *diagPath(void) {
+    if (gDiagPath) return gDiagPath;
+    NSArray *cands = @[
+        @"/var/mobile/Library/Logs/TetherMeReborn-diag.txt",
+        @"/var/mobile/tmr-diag.txt",
+        [NSTemporaryDirectory() stringByAppendingPathComponent:@"tmr-diag.txt"],
+    ];
+    for (NSString *c in cands) {
+        NSString *dir = [c stringByDeletingLastPathComponent];
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                                  withIntermediateDirectories:YES attributes:nil error:NULL];
+        if ([[NSFileManager defaultManager] isWritableFileAtPath:dir] ||
+            [[NSFileManager defaultManager] fileExistsAtPath:c]) {
+            gDiagPath = c;
+            return c;
+        }
+    }
+    gDiagPath = cands.lastObject;
+    return gDiagPath;
+}
 
 /* 每写一段就落盘一次：即使后面某一步崩了，前面的内容也在。 */
 static void emit(NSString *fmt, ...) {
@@ -235,27 +262,97 @@ static void emit(NSString *fmt, ...) {
     fflush(stdout);
     if (!gDiag) gDiag = [NSMutableString string];
     [gDiag appendString:line];
-    [gDiag writeToFile:kDiagPath atomically:YES
+    [gDiag writeToFile:diagPath() atomically:YES
               encoding:NSUTF8StringEncoding error:NULL];
 }
 
-static NSString *runCommand(const char *cmd) {
-    FILE *f = popen(cmd, "r");
-    if (!f) return nil;
-    NSMutableData *d = [NSMutableData data];
-    char buf[4096];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) [d appendBytes:buf length:n];
-    pclose(f);
-    return [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
-}
+/* ── 路由表（iOS SDK 不导出 net/route.h，结构体必须与内核完全一致） ── */
+#define TMR_CTL_NET       4
+#define TMR_PF_ROUTE      17
+#define TMR_NET_RT_DUMP   1
+#define TMR_RTM_GET       0x4
+#define TMR_RTF_UP        0x1
+#define TMR_RTAX_DST      0
+#define TMR_RTAX_GATEWAY  1
+#define TMR_RTAX_NETMASK  2
+#define TMR_RTAX_IFP      4
+#define TMR_RTAX_MAX      8
 
-static void emitSection(const char *title, const char *cmd) {
-    emit(@"\n[%s]\n", title);
-    NSString *out = runCommand(cmd);
-    if (!out.length) { emit(@"  (无输出)\n"); return; }
-    emit(@"%@", out);
-    if ([out characterAtIndex:out.length - 1] != '\n') emit(@"\n");
+struct tmr_rt_metrics {
+    uint32_t rmx_locks, rmx_mtu, rmx_hopcount;
+    int32_t  rmx_expire;
+    uint32_t rmx_recvpipe, rmx_sendpipe, rmx_ssthresh;
+    uint32_t rmx_rtt, rmx_rttvar, rmx_pksent, rmx_state;
+    uint32_t rmx_filler[3];
+};
+
+struct tmr_rt_msghdr {
+    u_short  rtm_msglen;
+    u_char   rtm_version;
+    u_char   rtm_type;
+    u_short  rtm_index;
+    int      rtm_flags;
+    int      rtm_addrs;
+    pid_t    rtm_pid;
+    int      rtm_seq;
+    int      rtm_errno;
+    int      rtm_use;
+    uint32_t rtm_inits;
+    struct tmr_rt_metrics rtm_rmx;
+};
+
+extern int sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp,
+                  void *newp, size_t newlen);
+
+static NSString *defaultRouteInterface(void) {
+    int mib[6] = { TMR_CTL_NET, TMR_PF_ROUTE, 0, 0, TMR_NET_RT_DUMP, 0 };
+    size_t len = 0;
+    if (sysctl(mib, 6, NULL, &len, NULL, 0) != 0 || len < sizeof(struct tmr_rt_msghdr)) return nil;
+    char *buf = (char *)malloc(len);
+    if (!buf) return nil;
+    if (sysctl(mib, 6, buf, &len, NULL, 0) != 0) { free(buf); return nil; }
+
+    NSString *found = nil;
+    char *p = buf, *end = buf + len;
+    while (p + sizeof(struct tmr_rt_msghdr) <= end) {
+        struct tmr_rt_msghdr *rtm = (struct tmr_rt_msghdr *)p;
+        if (rtm->rtm_msglen < sizeof(struct tmr_rt_msghdr)) break;
+        char *next = p + rtm->rtm_msglen;
+        if (next > end) break;
+
+        if (rtm->rtm_type == TMR_RTM_GET && (rtm->rtm_flags & TMR_RTF_UP)) {
+            struct sockaddr *sa = (struct sockaddr *)(rtm + 1);
+            struct sockaddr *dst = NULL, *mask = NULL, *gate = NULL;
+            for (int i = 0; i < TMR_RTAX_MAX; i++) {
+                if (!(rtm->rtm_addrs & (1 << i))) continue;
+                if ((char *)sa + sizeof(struct sockaddr) > next) break;
+                if (i == TMR_RTAX_DST) dst = sa;
+                else if (i == TMR_RTAX_NETMASK) mask = sa;
+                else if (i == TMR_RTAX_GATEWAY) gate = sa;
+                if (sa->sa_len == 0) break;
+                sa = (struct sockaddr *)((char *)sa + ((sa->sa_len + 3) & ~3));
+            }
+            BOOL isDefault = NO;
+            if (dst && dst->sa_family == AF_INET) {
+                BOOL zeroDst = (((struct sockaddr_in *)dst)->sin_addr.s_addr == 0);
+                BOOL zeroMask = YES;
+                if (mask && mask->sa_family == AF_INET)
+                    zeroMask = (((struct sockaddr_in *)mask)->sin_addr.s_addr == 0);
+                isDefault = zeroDst && zeroMask;
+            }
+            if (isDefault && gate && gate->sa_family == AF_LINK) {
+                struct sockaddr_dl *dl = (struct sockaddr_dl *)gate;
+                if (dl->sdl_nlen > 0 && dl->sdl_nlen < 64 && !found) {
+                    found = [[NSString alloc] initWithBytes:dl->sdl_data
+                                                     length:dl->sdl_nlen
+                                                   encoding:NSUTF8StringEncoding];
+                }
+            }
+        }
+        p = next;
+    }
+    free(buf);
+    return found;
 }
 
 static int hotspotStateFromSystem(void) {
@@ -283,29 +380,94 @@ static int hotspotStateFromSystem(void) {
     return state;
 }
 
+static void emitInterfaces(void) {
+    emit(@"\n[全部接口地址]\n");
+    struct ifaddrs *ifs = NULL, *i;
+    if (getifaddrs(&ifs) != 0) { emit(@"  读取失败\n"); return; }
+    for (i = ifs; i; i = i->ifa_next) {
+        if (!i->ifa_addr || !i->ifa_name) continue;
+        int fam = i->ifa_addr->sa_family;
+        if (fam != AF_INET && fam != AF_INET6) continue;
+        char a[INET6_ADDRSTRLEN] = "?", m[INET6_ADDRSTRLEN] = "-", d[INET6_ADDRSTRLEN] = "-";
+        const void *pa = NULL, *pm = NULL, *pd = NULL;
+        if (fam == AF_INET) {
+            pa = &((struct sockaddr_in *)i->ifa_addr)->sin_addr;
+            if (i->ifa_netmask) pm = &((struct sockaddr_in *)i->ifa_netmask)->sin_addr;
+            if (i->ifa_dstaddr) pd = &((struct sockaddr_in *)i->ifa_dstaddr)->sin_addr;
+        } else {
+            pa = &((struct sockaddr_in6 *)i->ifa_addr)->sin6_addr;
+            if (i->ifa_netmask) pm = &((struct sockaddr_in6 *)i->ifa_netmask)->sin6_addr;
+            if (i->ifa_dstaddr) pd = &((struct sockaddr_in6 *)i->ifa_dstaddr)->sin6_addr;
+        }
+        inet_ntop(fam, pa, a, sizeof(a));
+        if (pm) inet_ntop(fam, pm, m, sizeof(m));
+        if (pd) inet_ntop(fam, pd, d, sizeof(d));
+        emit(@"  %-8s %-6s %-24s mask %-18s peer %-18s %s%s\n",
+             i->ifa_name, fam == AF_INET ? "IPv4" : "IPv6", a, m, d,
+             (i->ifa_flags & IFF_UP) ? "UP" : "down",
+             (i->ifa_flags & IFF_POINTOPOINT) ? " P2P" : "");
+    }
+    freeifaddrs(ifs);
+}
+
+static void emitLogTail(void) {
+    emit(@"\n[插件日志末尾 100 行]\n");
+    NSString *log = [NSString stringWithContentsOfFile:@"/var/mobile/Library/Logs/TetherMeReborn.log"
+                                             encoding:NSUTF8StringEncoding error:NULL];
+    if (!log.length) { emit(@"  (无 /var/mobile/Library/Logs/TetherMeReborn.log)\n"); return; }
+    NSArray *lines = [log componentsSeparatedByString:@"\n"];
+    NSUInteger start = lines.count > 100 ? lines.count - 100 : 0;
+    for (NSUInteger k = start; k < lines.count; k++)
+        if ([lines[k] length]) emit(@"  %@\n", lines[k]);
+}
+
 static void handleDiag(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
-    [[NSFileManager defaultManager] createDirectoryAtPath:@"/var/mobile/Library/Logs"
-                              withIntermediateDirectories:YES attributes:nil error:NULL];
 
     emit(@"=== TetherMeReborn 自检 ===\n");
-    emit(@"用户: %d  进度: %s\n", geteuid(), getprogname());
+    emit(@"uid = %d\n", geteuid());
 
-    emitSection("当前上联设置", "cat /var/mobile/Library/Preferences/com.tmr.tethermereborn.plist 2>&1");
-    emitSection("全部接口", "ifconfig -a 2>&1");
-    emitSection("IPv4 路由表", "netstat -rn -f inet 2>&1");
-    emitSection("pf 规则: com.apple.internet-sharing",
-                "pfctl -a com.apple.internet-sharing -sr 2>&1");
-    emitSection("pf 全局 nat 规则", "pfctl -s nat 2>&1");
-    emitSection("插件日志末尾 120 行",
-                "tail -n 120 /var/mobile/Library/Logs/TetherMeReborn.log 2>&1");
+    emit(@"\n[上联设置]\n");
+    emit(@"  sourceInterface = %@\n", readPref(@"sourceInterface") ?: @"(未设置)");
+    emit(@"  customInterface = %@\n", readPref(@"customInterface") ?: @"(空)");
+    emit(@"  overrideSource  = %@\n", [loadPrefs()[@"overrideSource"] boolValue] ? @"YES" : @"NO");
+    emit(@"  自动可选的隧道  = %@\n", pickVPNInterface() ?: @"(无)");
 
-    /* 不走 netrb：SCPreferences 里的 State 与 SpringBoard 用的同一个键，
-     * 也避免 netrb 的取值函数在个别 iOS 上签名不同把进程带崩。 */
+    emitInterfaces();
+
+    NSString *def = defaultRouteInterface();
+    emit(@"\n[默认路由接口]\n  %@\n", def ?: @"(读不到)");
+
+    /* 逐个检查 utun/ppp 能不能当上联：netrb 必须有 IPv4 才能做 NAT 源 */
+    emit(@"\n[隧道可用性]\n");
+    struct ifaddrs *ifs = NULL, *i;
+    BOOL anyTunnel = NO;
+    if (getifaddrs(&ifs) == 0) {
+        for (i = ifs; i; i = i->ifa_next) {
+            if (!i->ifa_name || !isTunnel(i->ifa_name)) continue;
+            anyTunnel = YES;
+            if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET) continue;
+            in_addr_t a = 0, mk = 0, peer = 0;
+            if (interfaceIPv4(i->ifa_name, &a, &mk, &peer)) {
+                struct in_addr ia = { a }, im = { mk }, ip = { peer };
+                emit(@"  %-8s 可用  %s/%s peer %s\n", i->ifa_name,
+                     inet_ntoa(ia), inet_ntoa(im), inet_ntoa(ip));
+            } else {
+                struct in_addr ia = { ((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr };
+                emit(@"  %-8s 不可用（IPv4 是 %s，链路本地或 0）\n", i->ifa_name, inet_ntoa(ia));
+            }
+        }
+        freeifaddrs(ifs);
+    }
+    if (!anyTunnel) emit(@"  (没看到 utun*/ppp* 接口)\n");
+
     int st = hotspotStateFromSystem();
     emit(@"\n[热点状态]\n  %d（1023 = 开，1022 = 关，-1 = 读不到）\n", st);
 
-    emit(@"\n=== 自检结束，已保存到 %s ===\n", kDiagPath.UTF8String);
+    emitLogTail();
+
+    emit(@"\n=== 自检结束 ===\n");
+    emit(@"文件：%@\n", diagPath());
 }
 
 /* ─────────────────────── 子命令 ─────────────────────── */
