@@ -1,6 +1,6 @@
 # TetherMe Reborn
 
-TetherMe（`net.tetherme.tetherme8` 2.1.1，作者 Sam Bingner）的现代重实现：**iOS 15–17 / roothide（隐根）与 rootless（无根）越狱**，重新打开被运营商屏蔽的「个人热点」，并保留原版的核心行为——用手机自身的 APN 承载共享流量。
+TetherMe（`net.tetherme.tetherme8` 2.1.1，作者 Sam Bingner）的现代重实现：**iOS 15–17 / roothide（隐根）与 rootless（无根）越狱**，重新打开被运营商屏蔽的「个人热点」，把共享出口改到手机的上网 APN 或已连接的 VPN，并保留原版的核心行为——用手机自身的 APN 承载共享流量。
 
 > 原版 2015 年最后更新，二进制为 32/64 位通用库，已无法在 iOS 17 上加载（arm64e 指针认证、无根/隐根路径、CommCenter 架构变化）。本仓库不是搬运原二进制，而是按逆向结论重写实现。
 
@@ -71,7 +71,7 @@ WiFiManagerClientSetMISDiscoveryState(mgr, on)                  → 同步 Wi-Fi
 | --- | --- | --- |
 | Enable | `enabled` | 总开关 |
 | Override Data Source | `setInt` | 改写共享上联接口 |
-| Share From | `intName` | `pdp_ip0` / Wi-Fi / USB 以太网 / VPN |
+| Share From | `intName` | `pdp_ip0` / Wi-Fi / USB 以太网 / IKEv2 / IPSec·OpenVPN / L2TP·PPTP / 自动检测 VPN |
 | Show Blue Bar | `blueBarEnabled` | 共享时状态栏蓝条 |
 | Keep Broadcasting | `keepWiFi` | 无设备连接时仍保持 SSID 广播 |
 | Share Over USB Only | `noWiFi` | 只走 USB/蓝牙，不广播 Wi-Fi |
@@ -98,7 +98,63 @@ WiFiManagerClientSetMISDiscoveryState(mgr, on)                  → 同步 Wi-Fi
 
 ---
 
-## 3. 目录结构
+## 3. VPN 共享（核心用途）
+
+手机连上 VPN 后，让热点客户端直接走 VPN 出网——这是原版 TetherMe 最主要的用途。证据在它的本地化字符串里（`en.lproj/TetherMe.strings`）：
+
+```
+"IKEV2_VPN"          = "IKEv2 VPN";
+"IPSEC_OPENVPN_VPN"  = "IPSec/OpenVPN VPN";
+"L2TP_PPTP_VPN"      = "L2TP/PPTP VPN";
+"AUTOVPN"            = "Auto-Detect Active VPN";
+"VPN_NOTICE"         = "Be sure to connect to the VPN while not connected to a WiFi network or your connection will drop when you enable Hotspot.";
+```
+
+### 3.1 为什么热点默认不走 VPN
+
+iOS 的个人热点由 netrb（MobileInternetSharing）把**上联接口** NAT 给 bridge100，这个上联默认写死为 `pdp_ip0`（蜂窝）。VPN 的 utun 接口虽然握着默认路由，却不在热点的 NAT 链上，所以客户端流量绕过 VPN 直接走蜂窝。
+
+把 `NETRBClientSetGlobalServiceState()` 字典里的 `interfaceName` 换成隧道接口，NAT 出口就变成隧道，客户端流量随 VPN 一起被加密送出：
+
+| VPN 类型 | 接口 |
+| --- | --- |
+| IKEv2、IPSec、OpenVPN、WireGuard | `utun0…utunN` |
+| L2TP、PPTP | `ppp0` |
+
+### 3.2 本实现的检测与改写
+
+1. `TMRDefaultRouteInterface()` 读内核路由表（`sysctl NET_RT_DUMP`），看默认路由落在哪个接口——开了 VPN 时通常就是 `utunN`，这是"当前活跃 VPN"最可靠的判断；
+2. 路由表拿不到时，枚举 `utun*`（已启用、有非回环 IPv4、取编号最大者），再退到 `ppp*`；
+3. 改写字典：`interfaceName` + `interfaceAddress` + `interfaceMask`/`networkMask`。隧道是点对点接口，掩码按 `/32` 写，把 NAT 源地址钉在隧道本端；
+4. `startAddress`/`endAddress`（热点 DHCP 池）保持 netrb 原值，不破坏客户端分地址。
+
+> 方案依据是原库残留的明文常量 `interfaceName / interfaceAddress / interfaceMask / networkMask / startAddress / endAddress`——正是这个上联字典的键。原库主逻辑被控制流平坦化混淆，无法逐指令比对，所以这是**按机制重写**而非二进制复原。
+
+### 3.3 用法
+
+1. 设置 → TetherMe Reborn → **共享上联** → 打开「改写共享上联」；
+2. **共享来源** 选「VPN（自动检测）」；
+3. **先连 VPN，再开个人热点**（顺序反了要重启热点）；
+4. 切换 VPN 或重连后，执行 `toggletether restart`（或关掉热点再开）。
+
+命令行：
+
+```bash
+toggletether source            # 看当前上联设置
+toggletether source vpn        # 自动检测 VPN
+toggletether source utun3      # 指定接口（自动检测不准时用）
+toggletether source default    # 回到蜂窝
+toggletether restart           # 关掉再开，让改动生效
+```
+
+成功时日志会打印：
+
+```
+[TetherMeReborn] 自动检测到 VPN 接口 utun3
+[TetherMeReborn] 共享上联改写：pdp_ip0 → utun3 (10.8.0.2/255.255.255.255)，客户端流量将经 VPN 出网
+```
+
+## 4. 目录结构
 
 ```
 .
@@ -109,13 +165,13 @@ WiFiManagerClientSetMISDiscoveryState(mgr, on)                  → 同步 Wi-Fi
 │   ├── DEBIAN/postinst          # 安装后重启 CommCenter/misd/SpringBoard
 │   └── Library/PreferenceLoader/Preferences/TetherMeReborn.plist   # 设置面板
 └── tool/
-    ├── toggletether.m           # 命令行开关
+    ├── toggletether.m           # 命令行开关 / 上联设置 / 重启热点
     └── Makefile
 ```
 
 ---
 
-## 4. 编译
+## 5. 编译
 
 依赖：Linux 或 macOS + [Theos](https://theos.dev)，iOS SDK 16.5，`ldid`。
 
@@ -133,11 +189,11 @@ make package THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1
 
 ---
 
-## 5. 界面语言
+## 6. 界面语言
 
 设置面板、`toggletether` 的提示与运行日志均为简体中文；产品名 `TetherMe Reborn` 与命令行参数（`on` / `off` / `status` / `toggle`）保持英文，便于写脚本。
 
-## 6. 安装与使用
+## 7. 安装与使用
 
 1. 用 Sileo / Zebra / Filza 安装 deb，或 `dpkg -i`；
 2. 安装脚本会重启 `CommCenter`、`misd`、`SpringBoard`；
@@ -160,17 +216,19 @@ log stream --predicate 'eventMessage CONTAINS "TetherMeReborn"' --level debug
 
 ---
 
-## 7. 已知限制（请务必阅读）
+## 8. 已知限制（请务必阅读）
 
 * **未在真机验证。** 本仓库的代码在本地编译通过、结构校验通过，但作者没有 iOS 17 设备可实测。首次安装请先用 `toggletether status` 与日志确认 hook 是否命中。
 * 原版二进制经过 CFF 混淆 + 字符串加密，**hook 符号名是根据残留常量与公开 API 推断的**，不是从原二进制里直接抠出来的。若 iOS 17 上某个符号改名，日志会打印 `… 不存在（可能已改名或未加载）`，按日志改 `Tweak.mm` 中的符号名即可。
-* **Share From（改写上联）为实验性功能**：默认关闭。开启后仅改写 netrb 传给 misd 的接口名与地址，未额外下发 PF NAT/DHCP 规则；把 Wi-Fi 作为上联的完整实现（PF NAT + bootpd 网关改写）可参考 [iOS-WiFi-tether](https://github.com/scog3/iOS-WiFi-tether)。
+* **VPN 共享未经真机验证**：改写的是 netrb 的上联字典。如果热点起不来或客户端没有网络，先执行 `toggletether source default` 回退到蜂窝，再把日志发出来。
+* **分应用代理 / 仅 IPv6 的 VPN 无法共享**：这类 VPN 不提供默认路由，也常常没有 IPv4 地址，自动检测会跳过（日志里会写「没有找到可用的 VPN 接口」）。此时需要用 `toggletether source utunN` 手动指定，且该接口必须真有 IPv4。
+* **Wi-Fi 作为上联仍是实验性功能**：只改写接口名与地址，没有下发 PF NAT / bootpd 网关改写；完整实现可参考 [iOS-WiFi-tether](https://github.com/scog3/iOS-WiFi-tether)。
 * 「Keep Broadcasting」目前只保存开关值，尚未实现"无客户端时维持广播"的定时器逻辑。
 * roothide 下 deb 安装到 `tweaksupport` 根，因此包内使用 rootful 路径布局（`/Library/MobileSubstrate/...`），由 roothide 的 dpkg 重定向，这是 roothide 包的标准做法。
 
 ---
 
-## 8. 合规说明
+## 9. 合规说明
 
 * 本项目**不包含**原版任何二进制、图片或字符串资源，仅参考其公开行为重写；
 * 仅用于你本人持有的设备、你本人有权使用的 SIM 卡；

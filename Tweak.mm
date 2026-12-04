@@ -7,6 +7,8 @@
 #import <net/if.h>
 #import <netinet/in.h>
 #import <arpa/inet.h>
+#import <net/if_dl.h>
+#import <stdlib.h>
 #import <os/log.h>
 #import <notify.h>
 #import <mach-o/dyld.h>
@@ -21,6 +23,35 @@
  * Injected into: CommCenter, misd, BTServer, UserEventAgent (netrb),
  *                Preferences (Settings), SpringBoard.
  */
+
+
+/* iOS SDK 未导出 <net/route.h> 与 <sys/sysctl.h>，只声明这里用到的部分。 */
+#define TMR_CTL_NET       4
+#define TMR_PF_ROUTE      17
+#define TMR_NET_RT_DUMP   1
+#define TMR_RTM_GET       0x4
+#define TMR_RTF_UP        0x1
+#define TMR_RTAX_DST      0
+#define TMR_RTAX_GATEWAY  1
+#define TMR_RTAX_NETMASK  2
+#define TMR_RTAX_MAX      7
+
+struct tmr_rt_msghdr {
+    u_short  rtm_msglen;
+    u_char   rtm_version;
+    u_char   rtm_type;
+    u_short  rtm_index;
+    int      rtm_flags;
+    int      rtm_addrs;
+    pid_t    rtm_pid;
+    int      rtm_seq;
+    int      rtm_errno;
+    int      rtm_use;
+    uint32_t rtm_inits;
+};
+
+extern int sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp,
+                  void *newp, size_t newlen);
 
 #define TMR_DOMAIN CFSTR("com.tmr.tethermereborn")
 #define TMR_TAG    @"[TetherMeReborn]"
@@ -297,7 +328,14 @@ static void TMRInstallCarrierHooks(void) {
 typedef int (*TMRNETRBSetGlobalState_t)(void *client, int state, CFDictionaryRef dict);
 static TMRNETRBSetGlobalState_t tmr_origNETRBSetState;
 
-static BOOL TMRInterfaceIPv4(const char *name, in_addr_t *addr, in_addr_t *mask) {
+/* utun0…utunN（IKEv2 / IPSec / OpenVPN / WireGuard 等）与 ppp0（L2TP、PPTP）
+ * 都是点对点接口：只有本端 /32 地址，对端地址放在 ifa_dstaddr 里。 */
+
+static BOOL TMRIsTunnel(const char *n) {
+    return n && (strncmp(n, "utun", 4) == 0 || strncmp(n, "ppp", 3) == 0);
+}
+
+static BOOL TMRInterfaceIPv4(const char *name, in_addr_t *addr, in_addr_t *mask, in_addr_t *peer) {
     struct ifaddrs *ifs = NULL, *i;
     BOOL ok = NO;
     if (getifaddrs(&ifs) != 0) return NO;
@@ -307,8 +345,14 @@ static BOOL TMRInterfaceIPv4(const char *name, in_addr_t *addr, in_addr_t *mask)
         in_addr_t a = ((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr;
         if ((ntohl(a) >> 16) == 0xA9FE) continue;   /* link-local */
         *addr = a;
-        *mask = i->ifa_netmask ? ((struct sockaddr_in *)i->ifa_netmask)->sin_addr.s_addr
-                               : htonl(0xFFFFFF00);
+        in_addr_t m = i->ifa_netmask ? ((struct sockaddr_in *)i->ifa_netmask)->sin_addr.s_addr : 0;
+        /* 隧道接口没有正常掩码，netrb 需要 /32 才能把 NAT 源地址钉在本端 */
+        *mask = (m == 0 || TMRIsTunnel(name)) ? htonl(0xFFFFFFFF) : m;
+        if (peer) {
+            *peer = 0;
+            if (i->ifa_dstaddr && i->ifa_dstaddr->sa_family == AF_INET)
+                *peer = ((struct sockaddr_in *)i->ifa_dstaddr)->sin_addr.s_addr;
+        }
         ok = YES;
         break;
     }
@@ -316,15 +360,120 @@ static BOOL TMRInterfaceIPv4(const char *name, in_addr_t *addr, in_addr_t *mask)
     return ok;
 }
 
+/* 内核路由表里的默认路由（0.0.0.0/0）指向哪个接口。
+ * 开了 VPN 时这里通常就是 utunN，这是"当前活跃 VPN"最可靠的判断。 */
+static NSString *TMRDefaultRouteInterface(void) {
+    int mib[6] = { TMR_CTL_NET, TMR_PF_ROUTE, 0, 0, TMR_NET_RT_DUMP, 0 };
+    size_t len = 0;
+    if (sysctl(mib, 6, NULL, &len, NULL, 0) != 0 || len < sizeof(struct tmr_rt_msghdr)) return nil;
+
+    char *buf = (char *)malloc(len);
+    if (!buf) return nil;
+    if (sysctl(mib, 6, buf, &len, NULL, 0) != 0) { free(buf); return nil; }
+
+    NSString *found = nil;
+    char *p = buf, *end = buf + len;
+    while (p + sizeof(struct tmr_rt_msghdr) <= end) {
+        struct tmr_rt_msghdr *rtm = (struct tmr_rt_msghdr *)p;
+        if (rtm->rtm_msglen < sizeof(struct tmr_rt_msghdr)) break;
+        char *next = p + rtm->rtm_msglen;
+        if (next > end) break;
+
+        if (rtm->rtm_type == TMR_RTM_GET && (rtm->rtm_flags & TMR_RTF_UP)) {
+            struct sockaddr *sa = (struct sockaddr *)(rtm + 1);
+            struct sockaddr *dst = NULL, *mask = NULL, *gate = NULL;
+            for (int i = 0; i < TMR_RTAX_MAX; i++) {
+                if (!(rtm->rtm_addrs & (1 << i))) continue;
+                if ((char *)sa + sizeof(struct sockaddr) > next) break;
+                if (i == TMR_RTAX_DST) dst = sa;
+                else if (i == TMR_RTAX_NETMASK) mask = sa;
+                else if (i == TMR_RTAX_GATEWAY) gate = sa;
+                if (sa->sa_len == 0) break;
+                sa = (struct sockaddr *)((char *)sa + ((sa->sa_len + 3) & ~3));
+            }
+            BOOL isDefault = NO;
+            if (dst && dst->sa_family == AF_INET) {
+                BOOL zeroDst = (((struct sockaddr_in *)dst)->sin_addr.s_addr == 0);
+                BOOL zeroMask = YES;
+                if (mask && mask->sa_family == AF_INET)
+                    zeroMask = (((struct sockaddr_in *)mask)->sin_addr.s_addr == 0);
+                isDefault = zeroDst && zeroMask;
+            }
+            if (isDefault && gate && gate->sa_family == AF_LINK) {
+                struct sockaddr_dl *dl = (struct sockaddr_dl *)gate;
+                if (dl->sdl_nlen > 0 && dl->sdl_nlen < 64) {
+                    found = [[NSString alloc] initWithBytes:dl->sdl_data
+                                                     length:dl->sdl_nlen
+                                                   encoding:NSUTF8StringEncoding];
+                }
+            }
+        }
+        p = next;
+    }
+    free(buf);
+    return found;
+}
+
+/* 找当前 VPN 接口：默认路由在隧道上就用它，否则取编号最大的、已启用且有
+ * IPv4 地址的 utun（编号越大越可能是刚建立的那条），最后才退到 ppp。 */
+static NSString *TMRPickVPNInterface(void) {
+    NSString *def = TMRDefaultRouteInterface();
+    if (def.length && TMRIsTunnel(def.UTF8String)) return def;
+
+    struct ifaddrs *ifs = NULL, *i;
+    NSString *bestUtun = nil, *bestPpp = nil;
+    int bestIdx = -1;
+    if (getifaddrs(&ifs) != 0) return nil;
+    for (i = ifs; i; i = i->ifa_next) {
+        if (!i->ifa_name || !i->ifa_addr || i->ifa_addr->sa_family != AF_INET) continue;
+        if (!(i->ifa_flags & IFF_UP)) continue;
+        in_addr_t a = ((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr;
+        if (a == 0 || (ntohl(a) >> 16) == 0xA9FE) continue;
+        const char *n = i->ifa_name;
+        if (strncmp(n, "utun", 4) == 0) {
+            int idx = atoi(n + 4);
+            if (idx > bestIdx) {
+                bestIdx = idx;
+                bestUtun = [NSString stringWithUTF8String:n];
+            }
+        } else if (strncmp(n, "ppp", 3) == 0 && !bestPpp) {
+            bestPpp = [NSString stringWithUTF8String:n];
+        }
+    }
+    freeifaddrs(ifs);
+    return bestUtun ?: bestPpp;
+}
+
+/* 最终上联：手填接口名 > 面板选择。返回 nil 表示保持 netrb 原本的上联。 */
+static NSString *TMRResolveSource(void) {
+    NSString *custom = TMRStrPref(CFSTR("customInterface"), @"");
+    custom = [custom stringByTrimmingCharactersInSet:
+              [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (custom.length) return custom;
+
+    NSString *sel = TMRStrPref(CFSTR("sourceInterface"), @"pdp_ip0");
+    if ([sel isEqualToString:@"vpn"]) {
+        NSString *picked = TMRPickVPNInterface();
+        if (!picked) {
+            TMRLOG(@"没有找到可用的 VPN 接口（utun*/ppp*），热点继续走原上联");
+        } else {
+            TMRLOG(@"自动检测到 VPN 接口 %@", picked);
+        }
+        return picked;
+    }
+    return sel.length ? sel : nil;
+}
+
 static CFMutableDictionaryRef TMRRewriteUpstream(CFDictionaryRef dict) {
     CFStringRef ifName = (CFStringRef)CFDictionaryGetValue(dict, CFSTR("interfaceName"));
     if (!ifName || CFGetTypeID(ifName) != CFStringGetTypeID()) return NULL;
 
-    NSString *want = TMRStrPref(CFSTR("sourceInterface"), @"pdp_ip0");
-    if (!want.length || [want isEqualToString:(__bridge NSString *)ifName]) return NULL;
+    NSString *want = TMRResolveSource();
+    if (!want.length) return NULL;
+    if ([want isEqualToString:(__bridge NSString *)ifName]) return NULL;
 
-    in_addr_t addr = 0, mask = 0;
-    if (!TMRInterfaceIPv4(want.UTF8String, &addr, &mask)) {
+    in_addr_t addr = 0, mask = 0, peer = 0;
+    if (!TMRInterfaceIPv4(want.UTF8String, &addr, &mask, &peer)) {
         TMRLOG(@"共享上联 %@ 没有 IPv4 地址，保持 %@", want, (__bridge NSString *)ifName);
         return NULL;
     }
@@ -332,8 +481,7 @@ static CFMutableDictionaryRef TMRRewriteUpstream(CFDictionaryRef dict) {
     CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(NULL, 0, dict);
     if (!m) return NULL;
 
-    CFStringRef newName = (__bridge CFStringRef)want;
-    CFDictionarySetValue(m, CFSTR("interfaceName"), newName);
+    CFDictionarySetValue(m, CFSTR("interfaceName"), (__bridge CFStringRef)want);
 
     NSString *addrStr = [NSString stringWithUTF8String:inet_ntoa(*(struct in_addr *)&addr)];
     NSString *maskStr = [NSString stringWithUTF8String:inet_ntoa(*(struct in_addr *)&mask)];
@@ -342,8 +490,13 @@ static CFMutableDictionaryRef TMRRewriteUpstream(CFDictionaryRef dict) {
         CFDictionarySetValue(m, CFSTR("interfaceMask"), (__bridge CFStringRef)maskStr);
         CFDictionarySetValue(m, CFSTR("networkMask"), (__bridge CFStringRef)maskStr);
     }
-    TMRLOG(@"共享上联改写：%@ → %@ (%@/%@)",
-           (__bridge NSString *)ifName, want, addrStr, maskStr);
+    if (TMRIsTunnel(want.UTF8String)) {
+        TMRLOG(@"共享上联改写：%@ → %@ (%@/%@)，客户端流量将经 VPN 出网",
+               (__bridge NSString *)ifName, want, addrStr, maskStr);
+    } else {
+        TMRLOG(@"共享上联改写：%@ → %@ (%@/%@)",
+               (__bridge NSString *)ifName, want, addrStr, maskStr);
+    }
     return m;
 }
 

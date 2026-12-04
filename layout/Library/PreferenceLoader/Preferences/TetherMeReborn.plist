@@ -68,7 +68,7 @@
 			<key>label</key>
 			<string>共享上联</string>
 			<key>footerText</key>
-			<string>不用蜂窝数据，改为共享其他连接。改动在下次热点启动时生效。</string>
+			<string>默认走蜂窝数据。开启「改写共享上联」后可选其他出口；选「VPN 自动检测」时，手机当前连着的 VPN 会成为热点的出口，连接热点的设备即可直接走 VPN 上外网。改动需重启热点才生效。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -98,6 +98,7 @@
 			<key>validValues</key>
 			<array>
 				<string>pdp_ip0</string>
+				<string>vpn</string>
 				<string>en0</string>
 				<string>en1</string>
 				<string>en2</string>
@@ -105,10 +106,20 @@
 			<key>validTitles</key>
 			<array>
 				<string>蜂窝数据</string>
+				<string>VPN（自动检测）</string>
 				<string>Wi-Fi</string>
 				<string>USB 以太网</string>
 				<string>其他以太网</string>
 			</array>
+		</dict>
+
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>VPN 共享说明</string>
+			<key>footerText</key>
+			<string>先连上 VPN，再开热点；切换 VPN 或重连后请重启热点（关闭再打开「个人热点」，或执行 toggletether restart）。自动检测不准时可在终端指定接口，例如：toggletether source utun3；恢复自动：toggletether source vpn。</string>
 		</dict>
 
 		<dict>
