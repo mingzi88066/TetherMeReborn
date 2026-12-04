@@ -16,6 +16,13 @@
 #import <fcntl.h>
 #import <unistd.h>
 #import <sys/stat.h>
+/* 这个 SDK 没带 xpc 头文件，用到的不多，按 ABI 直接声明。 */
+typedef void *xpc_object_t;
+extern xpc_object_t xpc_dictionary_create(const void *keys, const void *values, size_t count);
+extern void xpc_dictionary_set_string(xpc_object_t dict, const char *key, const char *value);
+extern char *xpc_copy_description(xpc_object_t object);
+extern void xpc_release(xpc_object_t object);
+extern void xpc_retain(xpc_object_t object);
 
 /*
  * TetherMe Reborn  —  iOS 15–17 (rootless / roothide)
@@ -451,8 +458,11 @@ static void TMRInstallCarrierHooks(void) {
 
 /* ──────────────  netrb:  "Share From" upstream override  ────────────── */
 
-typedef int (*TMRNETRBSetGlobalState_t)(void *client, int state, CFDictionaryRef dict);
-static TMRNETRBSetGlobalState_t tmr_origNETRBSetState;
+typedef bool (*TMRNETRBSetState_t)(void *client, int state);
+typedef bool (*TMRNETRBStartService_t)(void *client, char *extName, int opMode,
+                                       int bridgeType, xpc_object_t param);
+static TMRNETRBSetState_t tmr_origNETRBSetState;
+static TMRNETRBStartService_t tmr_origNETRBStartService;
 
 /* utun0…utunN（IKEv2 / IPSec / OpenVPN / WireGuard 等）与 ppp0（L2TP、PPTP）
  * 都是点对点接口：只有本端 /32 地址，对端地址放在 ifa_dstaddr 里。 */
@@ -586,186 +596,135 @@ static NSString *TMRResolveSource(void) {
     return sel;
 }
 
-/* 字典内容一律打出来：iOS 16 的 netrb 键名和 2015 年那版不一样，
- * 这份日志是唯一能看清「真实键名」的地方。 */
-static void TMRDumpDict(CFDictionaryRef d, NSString *title) {
-    if (!d || CFGetTypeID(d) != CFDictionaryGetTypeID()) {
-        TMRLOG(@"%@：不是字典", title);
+/* ── 真正的 netrb API（依据 NETRB 私有头，iOS 上的两个入口） ──
+ *
+ *   bool _NETRBClientSetGlobalServiceState(NETRBClientRef client, netrbState state);
+ *        ↑ 只有两个参数。iOS 上这个函数根本不吃字典：1.4.x 把第三个参数当
+ *        CFDictionary 去 CFGetTypeID，读到的是寄存器里的残留值，运气差就把
+ *        设置进程搞崩，而且改什么都没用。
+ *
+ *   bool _NETRBClientStartService(NETRBClientRef client, netrbIfName extName,
+ *                                 netrbOpMode opMode, netrbBridgeType bridgeType,
+ *                                 xpc_object_t interfaceParam);
+ *        ↑ 只有这里能指定「外部接口」。extName 是上联接口名（char[16]），
+ *        interfaceParam 的键名由 Netrb 导出的 netrbClientInterfaceName /
+ *        netrbClientInterfaceNetworkMask 等全局变量给出，不能靠猜。
+ */
+static void TMRDumpXPC(xpc_object_t o, NSString *title);
+
+static const char *TMRNetrbKey(const char *sym, const char *fallback) {
+    static void *h;
+    if (!h) h = dlopen("/System/Library/PrivateFrameworks/Netrb.framework/Netrb", RTLD_LAZY);
+    const char **slot = (const char **)dlsym(RTLD_DEFAULT, sym);
+    if (!slot && h) slot = (const char **)dlsym(h, sym);
+    return (slot && *slot) ? *slot : fallback;
+}
+
+/* 给外部接口造一份 interfaceParam。只填名字和掩码：起止地址是内部 DHCP 池，
+ * 让 netrb 自己算，填错反而会把热点弄坏。 */
+static xpc_object_t TMRMakeInterfaceParam(NSString *ifname) {
+    in_addr_t a = 0, m = 0, p = 0;
+    if (!TMRInterfaceIPv4(ifname.UTF8String, &a, &m, &p)) return NULL;
+    char mb[INET_ADDRSTRLEN] = "";
+    struct in_addr im = { m };
+    inet_ntop(AF_INET, &im, mb, sizeof(mb));
+
+    xpc_object_t d = xpc_dictionary_create(NULL, NULL, 0);
+    if (!d) return NULL;
+    xpc_dictionary_set_string(d, TMRNetrbKey("netrbClientInterfaceName", "InterfaceName"),
+                              ifname.UTF8String);
+    xpc_dictionary_set_string(d, TMRNetrbKey("netrbClientInterfaceNetworkMask", "NetworkMask"),
+                              mb);
+    return d;
+}
+
+static void TMRDumpXPC(xpc_object_t o, NSString *title) {
+    if (!o) { TMRLOG(@"%@：(空)", title); return; }
+    char *desc = xpc_copy_description(o);
+    if (!desc) { TMRLOG(@"%@：(无法描述)", title); return; }
+    TMRLOG(@"%@：%s", title, desc);
+    free(desc);
+}
+
+/* 把已经在跑的热点重新指到隧道上。SetGlobalServiceState 只负责开关，
+ * 上联只能在 StartService 里给 —— 这就是 TetherMe 当年真正做的事。 */
+static void TMRRepointUpstream(void *client) {
+    if (!tmr_origNETRBStartService) {
+        TMRLOG(@"本进程没有 StartService，无法指定上联");
         return;
     }
-    CFIndex n = CFDictionaryGetCount(d);
-    TMRLOG(@"%@（%ld 项）", title, (long)n);
-    if (n <= 0 || n > 64) return;
-    const void **keys = (const void **)calloc((size_t)n, sizeof(void *));
-    const void **vals = (const void **)calloc((size_t)n, sizeof(void *));
-    if (!keys || !vals) { free(keys); free(vals); return; }
-    CFDictionaryGetKeysAndValues(d, keys, vals);
-    for (CFIndex i = 0; i < n; i++) {
-        NSString *k = [NSString stringWithFormat:@"%@", (__bridge id)keys[i]];
-        NSString *v = [NSString stringWithFormat:@"%@", (__bridge id)vals[i]];
-        if (v.length > 90) v = [[v substringToIndex:90] stringByAppendingString:@"…"];
-        TMRLOG(@"    %@ = %@", k, v);
-    }
-    free(keys);
-    free(vals);
-}
-
-/* 值长得像「上联」接口名吗。只认蜂窝与隧道：pdp_ip0 / utun4 / ppp0 / ipsec0。
- * 故意不认 bridge100 / ap1 / en0 —— 那些是共享侧的接口，跟着替换会把热点本体弄坏。 */
-static BOOL TMRLooksLikeIfaceName(NSString *s) {
-    if (![s isKindOfClass:[NSString class]] || s.length < 3 || s.length > 24) return NO;
-    const char *c = s.UTF8String;
-    if (!c) return NO;
-    static const char *pfx[] = { "pdp_ip", "utun", "ppp", "ipsec" };
-    for (size_t i = 0; i < sizeof(pfx) / sizeof(pfx[0]); i++) {
-        if (strncmp(c, pfx[i], strlen(pfx[i])) == 0) return YES;
-    }
-    return NO;
-}
-
-/*
- * 上联改写。关键点：不假设键名。
- *   1. 先找出字典里「原来的上联」字符串（通常是 pdp_ip0）和它的 IPv4 / 掩码；
- *   2. 把所有等于这三者的字符串值换成目标接口的值 —— 键名叫什么都能命中；
- *   3. 再补一份老 netrb 的标准键（interfaceName / interfaceAddress / …）。
- * 改不出来就返回 NULL，让调用方原样透传，绝不因为改写失败把热点弄挂。
- */
-static CFMutableDictionaryRef TMRRewriteUpstream(CFDictionaryRef dict) {
-    if (dict && CFGetTypeID(dict) != CFDictionaryGetTypeID()) return NULL;
-
     NSString *want = TMRResolveSource();
-    if (!want.length) return NULL;
-    /* dict 为 NULL 表示调用方让 netrb 用默认上联：这时只有确实是隧道才值得插手 */
-    if (!dict && !TMRIsTunnel(want.UTF8String)) return NULL;
+    if (!want.length || !TMRIsTunnel(want.UTF8String)) return;
 
-    in_addr_t addr = 0, mask = 0, peer = 0;
-    BOOL haveIPv4 = TMRInterfaceIPv4(want.UTF8String, &addr, &mask, &peer);
-    char ab[INET_ADDRSTRLEN] = "", mb[INET_ADDRSTRLEN] = "";
-    if (haveIPv4) {
-        struct in_addr ia = { addr }, im = { mask };
-        inet_ntop(AF_INET, &ia, ab, sizeof(ab));
-        inet_ntop(AF_INET, &im, mb, sizeof(mb));
-    } else {
-        TMRLOG(@"接口 %@ 没有 IPv4，只把接口名交给 netrb（NAT 可能失败）", want);
-    }
+    char name[16] = {0};
+    strlcpy(name, want.UTF8String, sizeof(name));
 
-    CFIndex n = dict ? CFDictionaryGetCount(dict) : 0;
-    const void **keys = NULL, **vals = NULL;
-    if (n > 0 && n <= 256) {
-        keys = (const void **)calloc((size_t)n, sizeof(void *));
-        vals = (const void **)calloc((size_t)n, sizeof(void *));
-        if (keys && vals) CFDictionaryGetKeysAndValues(dict, keys, vals);
+    xpc_object_t param = TMRMakeInterfaceParam(want);
+    TMRDumpXPC(param, @"StartService 参数");
+    bool ok = tmr_origNETRBStartService(client, name, 201 /* 共享 */, 300 /* 默认桥 */, param);
+    TMRLOG(@"StartService(%s, 201, 300) → %s", name, ok ? "true" : "false");
+    if (!ok) {
+        bool ok2 = tmr_origNETRBStartService(client, name, 201, 300, NULL);
+        TMRLOG(@"StartService 不带参数重试 → %s", ok2 ? "true" : "false");
     }
-
-    NSString *oldIface = nil, *oldAddr = nil, *oldMask = nil;
-    for (CFIndex i = 0; keys && i < n; i++) {
-        if (CFGetTypeID(vals[i]) != CFStringGetTypeID()) continue;
-        NSString *s = (__bridge NSString *)vals[i];
-        if (TMRLooksLikeIfaceName(s) && ![s isEqualToString:want]) { oldIface = s; break; }
-    }
-    if (oldIface) {
-        in_addr_t oa = 0, om = 0, op = 0;
-        if (TMRInterfaceIPv4(oldIface.UTF8String, &oa, &om, &op)) {
-            struct in_addr x = { oa }, y = { om };
-            char b1[INET_ADDRSTRLEN] = "", b2[INET_ADDRSTRLEN] = "";
-            inet_ntop(AF_INET, &x, b1, sizeof(b1));
-            inet_ntop(AF_INET, &y, b2, sizeof(b2));
-            oldAddr = @(b1);
-            oldMask = @(b2);
-        }
-    }
-
-    CFMutableDictionaryRef m = dict
-        ? CFDictionaryCreateMutableCopy(NULL, 0, dict)
-        : CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
-                                    &kCFTypeDictionaryValueCallBacks);
-    if (!m) { free(keys); free(vals); return NULL; }
-
-    BOOL changed = NO;
-    for (CFIndex i = 0; keys && i < n; i++) {
-        if (CFGetTypeID(vals[i]) != CFStringGetTypeID()) continue;
-        NSString *s = (__bridge NSString *)vals[i];
-        NSString *rep = nil;
-        if (oldIface && [s isEqualToString:oldIface]) {
-            rep = want;
-        } else if (oldAddr && [s isEqualToString:oldAddr] && haveIPv4) {
-            rep = @(ab);
-        } else if (oldMask && [s isEqualToString:oldMask] && haveIPv4) {
-            rep = @(mb);
-        } else if (TMRLooksLikeIfaceName(s) && ![s isEqualToString:want]) {
-            rep = want;
-        }
-        if (rep) {
-            CFDictionarySetValue(m, keys[i], (__bridge CFStringRef)rep);
-            changed = YES;
-            TMRLOG(@"  改键 %@：%@ → %@", (__bridge id)keys[i], s, rep);
-        }
-    }
-    free(keys);
-    free(vals);
-
-    /* 标准键兜底。老版 netrb 认这四个；新版键名不明时多给几个常见写法，
-     * 不认识的键 netrb 会忽略。 */
-    CFDictionarySetValue(m, CFSTR("interfaceName"), (__bridge CFStringRef)want);
-    if (!oldIface) {
-        CFDictionarySetValue(m, CFSTR("InterfaceName"), (__bridge CFStringRef)want);
-        if (haveIPv4) {
-            CFDictionarySetValue(m, CFSTR("InterfaceAddress"), (__bridge CFStringRef)@(ab));
-        }
-    }
-    if (haveIPv4) {
-        CFDictionarySetValue(m, CFSTR("interfaceAddress"), (__bridge CFStringRef)@(ab));
-        CFDictionarySetValue(m, CFSTR("interfaceMask"), (__bridge CFStringRef)@(mb));
-        CFDictionarySetValue(m, CFSTR("networkMask"), (__bridge CFStringRef)@(mb));
-    }
-
-    TMRLOG(@"共享上联 → %@%@（原上联 %@，命中 %s）", want,
-           haveIPv4 ? [NSString stringWithFormat:@" %s/%s", ab, mb] : @"（无 IPv4）",
-           oldIface ?: @"未知", changed ? "是" : "否");
-    return m;
+    if (param) xpc_release(param);
 }
 
-static int tmr_setGlobalServiceState(void *client, int state, CFDictionaryRef dict) {
-    TMRLOG(@"SetGlobalServiceState：state=%d dict=%p", state, dict);
-    TMRDumpDict(dict, @"原始字典");
+static bool tmr_setGlobalServiceState(void *client, int state) {
+    TMRLOG(@"SetGlobalServiceState：state=%d", state);
+    bool r = tmr_origNETRBSetState ? tmr_origNETRBSetState(client, state) : false;
+    TMRLOG(@"SetGlobalServiceState 返回 %s", r ? "true" : "false");
+    if (state == 1023 && TMRShareVPNEnabled()) TMRRepointUpstream(client);
+    return r;
+}
 
-    BOOL isDict = dict && CFGetTypeID(dict) == CFDictionaryGetTypeID();
-    CFMutableDictionaryRef rewritten = NULL;
-    /* 调用方很可能直接传 NULL（让 netrb 自己选上联）。这种情况自己合成一份，
-     * 但只用隧道合成，且 netrb 拒绝时立刻回退成原样调用，绝不把热点弄挂。 */
-    if (TMRShareVPNEnabled() && (isDict || (!dict && state == 1023))) {
-        rewritten = TMRRewriteUpstream(isDict ? dict : NULL);
-        if (rewritten) TMRDumpDict(rewritten, @"改写后字典");
+/* 系统自己调 StartService 时（有些机型是 sharingd/misd 拉起），直接把
+ * extName 和参数换成隧道，不必等我们事后重指。 */
+static bool tmr_startService(void *client, char *extName, int opMode, int bridgeType,
+                             xpc_object_t param) {
+    TMRLOG(@"StartService：extName=%s opMode=%d bridge=%d", extName ?: "(null)", opMode, bridgeType);
+    TMRDumpXPC(param, @"  原始参数");
+
+    if (!tmr_origNETRBStartService) return false;
+    if (!extName || !TMRShareVPNEnabled()) {
+        return tmr_origNETRBStartService(client, extName, opMode, bridgeType, param);
     }
-    int r = tmr_origNETRBSetState ? tmr_origNETRBSetState(client, state, rewritten ?: dict) : -1;
-    if (rewritten && r != 0) {
-        TMRLOG(@"netrb 拒绝了改写后的字典（返回 %d），回退原样再调一次", r);
-        r = tmr_origNETRBSetState ? tmr_origNETRBSetState(client, state, dict) : -1;
-        TMRLOG(@"回退后 netrb 返回 %d", r);
-        CFRelease(rewritten);
-        return r;
+
+    NSString *cur = @(extName);
+    NSString *want = TMRResolveSource();
+    if (!want.length || !TMRIsTunnel(want.UTF8String) || [cur isEqualToString:want]) {
+        return tmr_origNETRBStartService(client, extName, opMode, bridgeType, param);
     }
-    TMRLOG(@"netrb 返回 %d（0 一般为成功）%@", r, rewritten ? @"，已使用改写后的字典" : @"，使用原字典");
-    if (rewritten) CFRelease(rewritten);
+
+    char name[16] = {0};
+    strlcpy(name, want.UTF8String, sizeof(name));
+    xpc_object_t p2 = TMRMakeInterfaceParam(want);
+    bool r = tmr_origNETRBStartService(client, name, opMode, bridgeType, p2 ?: param);
+    TMRLOG(@"StartService 改写：%@ → %@，返回 %s", cur, want, r ? "true" : "false");
+    if (p2) xpc_release(p2);
     return r;
 }
 
 static void TMRInstallNETRBHooks(void) {
     void *h = dlopen("/System/Library/PrivateFrameworks/Netrb.framework/Netrb", RTLD_LAZY);
-    const char *names[] = {
-        "_NETRBClientSetGlobalServiceState",
-        "netrb_client_set_global_service_state",
-    };
-    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-        void *sym = dlsym(RTLD_DEFAULT, names[i]);
-        if (!sym && h) sym = dlsym(h, names[i]);
-        if (!sym) continue;
-        if (TMRHookSymbolRaw(sym, (void *)tmr_setGlobalServiceState,
-                             (void **)&tmr_origNETRBSetState, names[i])) {
-            return;
-        }
+
+    void *setState = dlsym(RTLD_DEFAULT, "_NETRBClientSetGlobalServiceState");
+    if (!setState && h) setState = dlsym(h, "_NETRBClientSetGlobalServiceState");
+    if (setState) {
+        TMRHookSymbolRaw(setState, (void *)tmr_setGlobalServiceState,
+                         (void **)&tmr_origNETRBSetState, "NETRBClientSetGlobalServiceState");
+    } else {
+        TMRLOG(@"本进程里没有 SetGlobalServiceState");
     }
-    TMRLOG(@"本进程里找不到 Netrb 的设置状态函数");
+
+    void *startService = dlsym(RTLD_DEFAULT, "_NETRBClientStartService");
+    if (!startService && h) startService = dlsym(h, "_NETRBClientStartService");
+    if (startService) {
+        TMRHookSymbolRaw(startService, (void *)tmr_startService,
+                         (void **)&tmr_origNETRBStartService, "NETRBClientStartService");
+    } else {
+        TMRLOG(@"本进程里没有 StartService");
+    }
 }
 
 /* ──────────────  SpringBoard:  status-bar ("blue bar")  ────────────── */

@@ -30,6 +30,13 @@
 #import <net/if_dl.h>
 #import <netinet/in.h>
 #import <arpa/inet.h>
+/* 这个 SDK 没带 xpc 头文件，用到的不多，按 ABI 直接声明。 */
+typedef void *xpc_object_t;
+extern xpc_object_t xpc_dictionary_create(const void *keys, const void *values, size_t count);
+extern void xpc_dictionary_set_string(xpc_object_t dict, const char *key, const char *value);
+extern char *xpc_copy_description(xpc_object_t object);
+extern void xpc_release(xpc_object_t object);
+extern void xpc_retain(xpc_object_t object);
 
 extern char **environ;
 
@@ -37,8 +44,12 @@ extern char **environ;
 #define MIS_OFF  1022
 
 typedef void *(*NETRBClientCreate_t)(CFAllocatorRef, CFStringRef, void *, void *);
-typedef int   (*NETRBSetState_t)(void *client, int state, CFDictionaryRef dict);
-typedef int   (*NETRBGetState_t)(void *client, int *state);
+/* iOS 上 SetGlobalServiceState 只有两个参数，不吃字典；指定上联只能靠
+ * StartService(client, extName, opMode, bridgeType, interfaceParam)。 */
+typedef bool  (*NETRBSetState_t)(void *client, int state);
+typedef bool  (*NETRBGetState_t)(void *client, int *state, int *reason);
+typedef bool  (*NETRBStartService_t)(void *client, char *extName, int opMode,
+                                     int bridgeType, xpc_object_t param);
 typedef void  (*NETRBDestroy_t)(void *client);
 
 typedef void *(*WiFiManagerCreate_t)(CFAllocatorRef, int);
@@ -194,39 +205,35 @@ static NSString *resolveSource(NSString *explicitName) {
     return sel.length ? sel : nil;
 }
 
-/* 返回 nil 表示按 netrb 默认（pdp_ip0）开热点。 */
-static CFDictionaryRef buildUpstreamDict(NSString *explicitName, NSString **usedOut) {
-    NSString *want = resolveSource(explicitName);
-    if (!want.length) return NULL;
+/* 给 StartService 造 interfaceParam。键名必须用 Netrb 自己导出的字符串变量，
+ * 手写 "interfaceName" 那套是 2015 年的东西，现在的 netrb 不认。 */
+static const char *netrbKey(const char *sym, const char *fallback) {
+    static void *h;
+    if (!h) h = dlopen("/System/Library/PrivateFrameworks/Netrb.framework/Netrb", RTLD_LAZY);
+    const char **slot = (const char **)dlsym(RTLD_DEFAULT, sym);
+    if (!slot && h) slot = (const char **)dlsym(h, sym);
+    return (slot && *slot) ? *slot : fallback;
+}
 
-    CFMutableDictionaryRef d = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
-                                                         &kCFTypeDictionaryKeyCallBacks,
-                                                         &kCFTypeDictionaryValueCallBacks);
-    if (!d) return NULL;
-    CFDictionarySetValue(d, CFSTR("interfaceName"), (__bridge CFStringRef)want);
-
+static xpc_object_t buildInterfaceParam(NSString *ifname, NSString **usedOut) {
+    if (!ifname.length) return NULL;
     in_addr_t addr = 0, mask = 0, peer = 0;
-    if (!interfaceIPv4(want.UTF8String, &addr, &mask, &peer)) {
-        /* 没有 IPv4 也照样把接口名交给 netrb，让它自己取地址；
-         * 有些隧道只有 IPv6，netrb 可能仍然接受。成败看读回的状态。 */
-        fprintf(stderr, "toggletether: 警告——接口 %s 没有 IPv4 地址，只能把接口名交给 netrb\n",
-                want.UTF8String);
-        if (usedOut) *usedOut = want;
-        return d;
+    if (!interfaceIPv4(ifname.UTF8String, &addr, &mask, &peer)) {
+        fprintf(stderr, "toggletether: 接口 %s 没有 IPv4 地址，netrb 没法拿它做 NAT 出口\n",
+                ifname.UTF8String);
+        return NULL;
     }
+    char mbuf[INET_ADDRSTRLEN] = "";
+    struct in_addr im = { mask };
+    inet_ntop(AF_INET, &im, mbuf, sizeof(mbuf));
 
-    char abuf[INET_ADDRSTRLEN] = "0.0.0.0", mbuf[INET_ADDRSTRLEN] = "0.0.0.0";
-    inet_ntop(AF_INET, &addr, abuf, sizeof(abuf));
-    inet_ntop(AF_INET, &mask, mbuf, sizeof(mbuf));
-    CFStringRef a = CFStringCreateWithCString(kCFAllocatorDefault, abuf, kCFStringEncodingUTF8);
-    CFStringRef m = CFStringCreateWithCString(kCFAllocatorDefault, mbuf, kCFStringEncodingUTF8);
-    if (a) { CFDictionarySetValue(d, CFSTR("interfaceAddress"), a); CFRelease(a); }
-    if (m) {
-        CFDictionarySetValue(d, CFSTR("interfaceMask"), m);
-        CFDictionarySetValue(d, CFSTR("networkMask"), m);
-        CFRelease(m);
-    }
-    if (usedOut) *usedOut = want;
+    xpc_object_t d = xpc_dictionary_create(NULL, NULL, 0);
+    if (!d) return NULL;
+    xpc_dictionary_set_string(d, netrbKey("netrbClientInterfaceName", "InterfaceName"),
+                              ifname.UTF8String);
+    xpc_dictionary_set_string(d, netrbKey("netrbClientInterfaceNetworkMask", "NetworkMask"),
+                              mbuf);
+    if (usedOut) *usedOut = ifname;
     return d;
 }
 
@@ -565,6 +572,7 @@ int main(int argc, char **argv) {
         NETRBClientCreate_t create = (NETRBClientCreate_t)find("_NETRBClientCreate", framework);
         NETRBSetState_t setState = (NETRBSetState_t)find("_NETRBClientSetGlobalServiceState", framework);
         NETRBGetState_t getState = (NETRBGetState_t)find("_NETRBClientGetGlobalServiceState", framework);
+        NETRBStartService_t startService = (NETRBStartService_t)find("_NETRBClientStartService", framework);
         NETRBDestroy_t destroy = (NETRBDestroy_t)find("_NETRBClientDestroy", framework);
 
         if (!create || !setState) {
@@ -578,8 +586,8 @@ int main(int argc, char **argv) {
             return 2;
         }
 
-        int current = 0;
-        if (getState) getState(client, &current);
+        int current = 0, reason = 0;
+        if (getState) getState(client, &current, &reason);
 
         BOOL want;
         BOOL restartMode = NO;
@@ -606,30 +614,34 @@ int main(int argc, char **argv) {
         }
 
         NSString *used = nil;
-        CFDictionaryRef upstream = want ? buildUpstreamDict(explicitIf, &used) : NULL;
+        NSString *wantIf = want ? resolveSource(explicitIf) : nil;
+        xpc_object_t param = want ? buildInterfaceParam(wantIf, &used) : NULL;
         if (used) {
             printf("上联接口：%s（NAT 出口走这里）\n", used.UTF8String);
         } else if (want) {
             printf("上联接口：netrb 默认（pdp_ip0）\n");
         }
 
-        int rc = 0;
+        bool rc = false;
         if (restartMode) {
-            int offRc = setState(client, MIS_OFF, NULL);
-            printf("已关闭热点（返回 %d），3 秒后重新开启…\n", offRc);
+            bool offRc = setState ? setState(client, MIS_OFF) : false;
+            printf("已关闭热点（返回 %s），3 秒后重新开启…\n", offRc ? "true" : "false");
             sleep(3);
-            rc = setState(client, MIS_ON, upstream);
-        } else {
-            rc = setState(client, want ? MIS_ON : MIS_OFF, want ? upstream : NULL);
         }
-        if (upstream) CFRelease(upstream);
+        rc = setState ? setState(client, want ? MIS_ON : MIS_OFF) : false;
+        if (want && used && startService) {
+            char nm[16] = {0};
+            strlcpy(nm, used.UTF8String, sizeof(nm));
+            bool ok = startService(client, nm, 201 /* 共享 */, 300 /* 默认桥 */, param);
+            printf("StartService(%s, 201, 300) 返回 %s\n", nm, ok ? "true" : "false");
+        }
+        if (param) xpc_release(param);
 
-        /* netrb 的返回值在不同 iOS 上含义不一致（有的直接回状态码），
-         * 所以以「读回来的状态」为准，而不是拿 rc 跟 0 比。 */
-        int after = -1;
-        if (getState) { after = 0; getState(client, &after); }
+        /* 以读回来的状态为准：rc 的语义在不同 iOS 上不一致 */
+        int after = -1, reason2 = 0;
+        if (getState) { after = 0; getState(client, &after, &reason2); }
 
-        printf("SetGlobalServiceState 返回 %d，当前状态 %d（1023 = 开）\n", rc, after);
+        printf("SetGlobalServiceState 返回 %s，当前状态 %d（1023 = 开）\n", rc ? "true" : "false", after);
         if (want && after != MIS_ON) {
             fprintf(stderr,
                     "toggletether: 热点没开起来。如果这个终端是沙盒应用，netrb 会直接拒绝，\n"

@@ -4,7 +4,30 @@ TetherMe（`net.tetherme.tetherme8` 2.1.1，作者 Sam Bingner）的现代重实
 
 > 原版 2015 年最后更新，二进制为 32/64 位通用库，已无法在 iOS 17 上加载（arm64e 指针认证、无根/隐根路径、CommCenter 架构变化）。本仓库不是搬运原二进制，而是按逆向结论重写实现。
 
-## 1.4.0 / 1.4.1 修了什么
+## 1.5.0：推翻重来——netrb 根本不收字典
+
+对着 `NETRB` 私有头（[dlevi309/NETRB.h](https://gist.github.com/dlevi309/a977b3a6ab4e8b7b66d0343bd9936252)）核对签名，1.2–1.4 的方向是错的：
+
+```c
+bool _NETRBClientSetGlobalServiceState(NETRBClientRef client, netrbState state);   /* 只有两个参数 */
+bool _NETRBClientStartService(NETRBClientRef client, netrbIfName extName,
+                              netrbOpMode opMode, netrbBridgeType bridgeType,
+                              xpc_object_t interfaceParam);                        /* 上联在这里指定 */
+```
+
+- **`SetGlobalServiceState` 只负责开关**（1023 开 / 1022 关），**没有任何字典参数**。之前几版把第三个参数当 `CFDictionary` 去 `CFGetTypeID`，读到的是寄存器里的残留值——改什么都没用，运气不好还会把设置进程直接搞崩。
+- **上联只能在 `StartService` 的 `extName`（`char[16]`）里给**，`interfaceParam` 是 xpc 字典，键名由 Netrb 导出的 `netrbClientInterfaceName` / `netrbClientInterfaceNetworkMask` 等全局变量给出（`dlsym` 取变量再解引用），手写 `interfaceName` 那套是 2015 年的写法。
+
+所以 1.5.0 的做法是：
+
+1. 钩 `SetGlobalServiceState`（两参数），`state == 1023` 且开着「热点走 VPN」时，紧接着调 `StartService(client, "utun7", 201, 300, param)` 把上联重指到隧道；
+2. 同时钩 `StartService` 本身：系统自己拉起热点时，直接把 `extName` 换成隧道，省掉事后重指；
+3. `interfaceParam` 只填接口名和掩码，起止地址留给 netrb 自己算，填错反而会把热点弄坏；
+4. 全部失败也只是保持原上联（蜂窝），不会把热点弄挂。
+
+---
+
+## 1.4.x 修了什么（已作废的方向）
 
 上一版（1.3.1）现场诊断拿到了关键数据：手机上有 `utun7 198.18.0.1/24`（Shadowrocket 的 TUN），工具也选对了接口，热点状态 1023，但**客户端流量依旧走蜂窝**。对着 `diag` 输出逐行比对，问题不是“改写失败”，而是**根本没改写**：
 
@@ -144,15 +167,15 @@ iOS 的个人热点由 netrb（MobileInternetSharing）把**上联接口** NAT �
 
 1. `TMRDefaultRouteInterface()` 读内核路由表（`sysctl NET_RT_DUMP`），看默认路由落在哪个接口——开了 VPN 时通常就是 `utunN`，这是"当前活跃 VPN"最可靠的判断；
 2. 路由表拿不到时，枚举 `utun*`（已启用、有非回环 IPv4、取编号最大者），再退到 `ppp*`；
-3. **按值改写，不假设键名**：先找出字典里原本的上联（值形如 `pdp_ip0` 的字符串）和它的 IPv4 / 掩码，把所有等于这三者的字符串值换成目标接口的值，键名叫什么都能命中；再补一份老 netrb 的标准键（`interfaceName` / `interfaceAddress` / `interfaceMask` / `networkMask`）；
-4. 只替换**上联侧**接口名（`pdp_ip* / utun* / ppp* / ipsec*`），`bridge*`、`ap*`、`en*` 这类共享侧接口一律不碰；
-5. `startAddress`/`endAddress`（热点 DHCP 池）保持 netrb 原值，不破坏客户端分地址。
+3. 热点被打开（`SetGlobalServiceState(1023)`）后，用 `StartService(client, extName, 201, 300, param)` 把**外部接口**指到隧道，`param` 的键名从 Netrb 导出的 `netrbClientInterfaceName` / `netrbClientInterfaceNetworkMask` 变量里取，不猜；
+4. 同时钩住系统自己发起的 `StartService`，`extName` 是 `pdp_ip*` 时直接换成隧道；
+5. `interfaceParam` 只给接口名和掩码，起止地址（内部 DHCP 池）交给 netrb，填错会破坏客户端分地址。
 
-> 方案依据是原库残留的明文常量 `interfaceName / interfaceAddress / interfaceMask / networkMask / startAddress / endAddress`——正是这个上联字典的键。原库主逻辑被控制流平坦化混淆，无法逐指令比对，所以这是**按机制重写**而非二进制复原。
+> 原版主库被控制流平坦化混淆，无法逐指令比对；但 `toggleTether` 是干净的，加上 Netrb 私有头的签名，机制已经确定：**开关走 `SetGlobalServiceState`，上联走 `StartService`**。1.2–1.4 版误以为上联藏在 `SetGlobalServiceState` 的字典里，方向是错的。
 
 ### 3.3 用法
 
-1. **先连上 VPN**，再到「设置 → 个人热点」把它打开（1.4.0 起默认就共享 VPN，没有额外开关要拨）；
+1. **先连上 VPN**，再到「设置 → 个人热点」把它打开（默认就共享 VPN，没有额外开关要拨）；
 2. 面板里的「共享来源」保持「VPN（自动检测）」即可；自动检测不准时再手动指定接口；
 3. 换 VPN 或重连之后，把「个人热点」关一次再打开（utun 编号会变，旧的上联会失效）。
 
@@ -172,13 +195,13 @@ toggletether diag              # 看接口、隧道、热点状态、插件日�
 成功时日志（`[插件日志]` 段）会打印：
 
 ```
-[TetherMeReborn] TetherMeReborn(wifid-123) SetGlobalServiceState：state=1023 dict=0x...
-[TetherMeReborn] TetherMeReborn(wifid-123) 原始字典（3 项）
-[TetherMeReborn] TetherMeReborn(wifid-123)     改键 kNETRBClientInterfaceName：pdp_ip0 → utun7
-[TetherMeReborn] TetherMeReborn(wifid-123) 共享上联 → utun7 198.18.0.1/255.255.255.0（原上联 pdp_ip0，命中 是）
+[TetherMeReborn] [TetherMeReborn](412) SetGlobalServiceState：state=1023
+[TetherMeReborn] [TetherMeReborn](412) SetGlobalServiceState 返回 true
+[TetherMeReborn] [TetherMeReborn](412) StartService 参数：{ InterfaceName = "utun7", NetworkMask = "255.255.255.0" }
+[TetherMeReborn] [TetherMeReborn](412) StartService(utun7, 201, 300) → true
 ```
 
-要看**真实的字典键名**，就看 `原始字典` 那几行——这是 iOS 16 上唯一能确认 netrb 协议的途径。
+`StartService ... → true` 是判断"上联真的换了"的唯一硬指标；`→ false` 说明 netrb 拒绝了这次重指，热点会保持原来的蜂窝出口。
 
 ### 3.4 用 Shadowrocket / Clash 这类代理 App 时的注意点
 
