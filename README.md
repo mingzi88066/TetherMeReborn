@@ -137,6 +137,8 @@ iOS 的个人热点由 netrb（MobileInternetSharing）把**上联接口** NAT �
 3. **先连 VPN，再开个人热点**（顺序反了要重启热点）；
 4. 切换 VPN 或重连后，执行 `toggletether restart`（或关掉热点再开）。
 
+> 原版那句提示 `Be sure to connect to the VPN while not connected to a WiFi network` 说的就是这里：开热点会把 Wi-Fi 切成 AP 模式，**依赖 Wi-Fi 建立的 VPN 会断线重连**，utun 编号随之变化，原先改写好的上联就失效了。最稳的做法是用蜂窝网络建立 VPN（IKEv2 / OpenVPN over cellular），再开热点。
+
 命令行：
 
 ```bash
