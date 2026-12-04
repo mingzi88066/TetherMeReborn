@@ -19,6 +19,7 @@
 /* 这个 SDK 没带 xpc 头文件，用到的不多，按 ABI 直接声明。 */
 typedef void *xpc_object_t;
 extern xpc_object_t xpc_dictionary_create(const void *keys, const void *values, size_t count);
+extern xpc_object_t xpc_dictionary_create_copy(xpc_object_t dict);
 extern void xpc_dictionary_set_string(xpc_object_t dict, const char *key, const char *value);
 extern char *xpc_copy_description(xpc_object_t object);
 extern void xpc_release(xpc_object_t object);
@@ -461,8 +462,10 @@ static void TMRInstallCarrierHooks(void) {
 typedef bool (*TMRNETRBSetState_t)(void *client, int state);
 typedef bool (*TMRNETRBStartService_t)(void *client, char *extName, int opMode,
                                        int bridgeType, xpc_object_t param);
+typedef bool (*TMRNETRBGetExtName_t)(void *client, char *extName);
 static TMRNETRBSetState_t tmr_origNETRBSetState;
 static TMRNETRBStartService_t tmr_origNETRBStartService;
+static TMRNETRBGetExtName_t tmr_origNETRBGetExtName;
 
 /* utun0…utunN（IKEv2 / IPSec / OpenVPN / WireGuard 等）与 ppp0（L2TP、PPTP）
  * 都是点对点接口：只有本端 /32 地址，对端地址放在 ifa_dstaddr 里。 */
@@ -620,16 +623,22 @@ static const char *TMRNetrbKey(const char *sym, const char *fallback) {
     return (slot && *slot) ? *slot : fallback;
 }
 
-/* 给外部接口造一份 interfaceParam。只填名字和掩码：起止地址是内部 DHCP 池，
- * 让 netrb 自己算，填错反而会把热点弄坏。 */
-static xpc_object_t TMRMakeInterfaceParam(NSString *ifname) {
+/* 给外部接口造一份 interfaceParam。
+ *
+ * 系统自己拉起热点时会给一份完整字典（含 startAddress/endAddress 这个
+ * 172.20.10.x 的 DHCP 池），这时只在副本上换接口相关字段，DHCP 池原样保留——
+ * 这正是原版那六个键（interfaceName/interfaceAddress/interfaceMask/
+ * networkMask/startAddress/endAddress）的用法：改上联，不动地址池。
+ * 没有原始字典时只填接口名和掩码，让 netrb 自己取默认池。 */
+static xpc_object_t TMRMakeInterfaceParam(NSString *ifname, xpc_object_t base) {
     in_addr_t a = 0, m = 0, p = 0;
     if (!TMRInterfaceIPv4(ifname.UTF8String, &a, &m, &p)) return NULL;
     char mb[INET_ADDRSTRLEN] = "";
     struct in_addr im = { m };
     inet_ntop(AF_INET, &im, mb, sizeof(mb));
 
-    xpc_object_t d = xpc_dictionary_create(NULL, NULL, 0);
+    xpc_object_t d = base ? xpc_dictionary_create_copy(base)
+                          : xpc_dictionary_create(NULL, NULL, 0);
     if (!d) return NULL;
     xpc_dictionary_set_string(d, TMRNetrbKey("netrbClientInterfaceName", "InterfaceName"),
                               ifname.UTF8String);
@@ -646,6 +655,16 @@ static void TMRDumpXPC(xpc_object_t o, NSString *title) {
     free(desc);
 }
 
+/* netrb 自己记着「当前外部接口叫什么」，这是唯一能证伪的读数：
+ * StartService 返回 true 只代表调用没被拒，GetExtName 才是实际生效的上联。 */
+static void TMRLogExtName(void *client) {
+    if (!tmr_origNETRBGetExtName) return;
+    char cur[16] = {0};
+    bool ok = tmr_origNETRBGetExtName(client, cur);
+    TMRLOG(@"netrb 当前外部接口：%s（GetExtName 返回 %s）",
+           ok && cur[0] ? cur : "(空)", ok ? "true" : "false");
+}
+
 /* 把已经在跑的热点重新指到隧道上。SetGlobalServiceState 只负责开关，
  * 上联只能在 StartService 里给 —— 这就是 TetherMe 当年真正做的事。 */
 static void TMRRepointUpstream(void *client) {
@@ -659,7 +678,7 @@ static void TMRRepointUpstream(void *client) {
     char name[16] = {0};
     strlcpy(name, want.UTF8String, sizeof(name));
 
-    xpc_object_t param = TMRMakeInterfaceParam(want);
+    xpc_object_t param = TMRMakeInterfaceParam(want, NULL);
     TMRDumpXPC(param, @"StartService 参数");
     bool ok = tmr_origNETRBStartService(client, name, 201 /* 共享 */, 300 /* 默认桥 */, param);
     TMRLOG(@"StartService(%s, 201, 300) → %s", name, ok ? "true" : "false");
@@ -668,6 +687,7 @@ static void TMRRepointUpstream(void *client) {
         TMRLOG(@"StartService 不带参数重试 → %s", ok2 ? "true" : "false");
     }
     if (param) xpc_release(param);
+    TMRLogExtName(client);
 }
 
 static bool tmr_setGlobalServiceState(void *client, int state) {
@@ -698,10 +718,11 @@ static bool tmr_startService(void *client, char *extName, int opMode, int bridge
 
     char name[16] = {0};
     strlcpy(name, want.UTF8String, sizeof(name));
-    xpc_object_t p2 = TMRMakeInterfaceParam(want);
+    xpc_object_t p2 = TMRMakeInterfaceParam(want, param);
     bool r = tmr_origNETRBStartService(client, name, opMode, bridgeType, p2 ?: param);
     TMRLOG(@"StartService 改写：%@ → %@，返回 %s", cur, want, r ? "true" : "false");
     if (p2) xpc_release(p2);
+    TMRLogExtName(client);
     return r;
 }
 
@@ -725,6 +746,11 @@ static void TMRInstallNETRBHooks(void) {
     } else {
         TMRLOG(@"本进程里没有 StartService");
     }
+
+    void *getExt = dlsym(RTLD_DEFAULT, "_NETRBClientGetExtName");
+    if (!getExt && h) getExt = dlsym(h, "_NETRBClientGetExtName");
+    tmr_origNETRBGetExtName = (TMRNETRBGetExtName_t)getExt;
+    TMRLOG(@"GetExtName %@", getExt ? @"可用（会打印实际生效的上联）" : @"不可用");
 }
 
 /* ──────────────  SpringBoard:  status-bar ("blue bar")  ────────────── */

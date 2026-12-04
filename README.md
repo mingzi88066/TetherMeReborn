@@ -3,6 +3,15 @@
 TetherMe（`net.tetherme.tetherme8` 2.1.1，作者 Sam Bingner）的现代重实现：**iOS 15–17 / roothide（隐根）与 rootless（无根）越狱**，重新打开被运营商屏蔽的「个人热点」，把共享出口改到手机的上网 APN 或已连接的 VPN，并保留原版的核心行为——用手机自身的 APN 承载共享流量。
 
 > 原版 2015 年最后更新，二进制为 32/64 位通用库，已无法在 iOS 17 上加载（arm64e 指针认证、无根/隐根路径、CommCenter 架构变化）。本仓库不是搬运原二进制，而是按逆向结论重写实现。
+>
+> 原版逐条反汇编记录见 **[docs/reverse-2.1.1.md](docs/reverse-2.1.1.md)**（`toggleTether` 六个函数的完整还原、注入范围、上联字典的六个键、设置面板的 `MISManager` / `_shareFrom`）。
+
+## 1.6.0：按原版的做法改上联，并让它可证伪
+
+反汇编原版的 `toggleTether` 后确认：`SetGlobalServiceState` 调用点只有 `x0=client`、`w1=state`，`x2` 从未被写——两个参数，实锤。改上联只能是 `StartService`。1.6.0 修正两处：
+
+1. **不要另造字典**：系统拉起热点时会传一份完整 `interfaceParam`（含 `startAddress` / `endAddress` 的 DHCP 池），现在在这份字典的副本上只换 `interfaceName` / `networkMask`，地址池原样保留——这正是原版那六个键（`interfaceName` / `interfaceAddress` / `interfaceMask` / `networkMask` / `startAddress` / `endAddress`）的用法。
+2. **要能证伪**：`StartService` 返回 `true` 只代表调用没被拒。新增 `_NETRBClientGetExtName` 校验，每次改写后打印「netrb 当前外部接口」；`toggletether diag` 里也多了一段 `[netrb 实际外部接口]`。
 
 ## 1.5.0：推翻重来——netrb 根本不收字典
 

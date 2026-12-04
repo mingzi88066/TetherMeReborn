@@ -50,6 +50,7 @@ typedef bool  (*NETRBSetState_t)(void *client, int state);
 typedef bool  (*NETRBGetState_t)(void *client, int *state, int *reason);
 typedef bool  (*NETRBStartService_t)(void *client, char *extName, int opMode,
                                      int bridgeType, xpc_object_t param);
+typedef bool  (*NETRBGetExtName_t)(void *client, char *extName);
 typedef void  (*NETRBDestroy_t)(void *client);
 
 typedef void *(*WiFiManagerCreate_t)(CFAllocatorRef, int);
@@ -368,8 +369,25 @@ static NSString *defaultRouteInterface(void) {
     return found;
 }
 
-static int hotspotStateFromSystem(void) {
-    void *h = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration",
+/* netrb 记着当前外部接口；这是判断「上联到底有没有换成隧道」的唯一硬指标，
+ * StartService 返回 true 只说明调用没被拒。 */
+static NSString *netrbExtName(void) {
+    const char *framework = "/System/Library/PrivateFrameworks/Netrb.framework/Netrb";
+    NETRBClientCreate_t create = (NETRBClientCreate_t)find("_NETRBClientCreate", framework);
+    NETRBGetExtName_t getExt = (NETRBGetExtName_t)find("_NETRBClientGetExtName", framework);
+    NETRBDestroy_t destroy = (NETRBDestroy_t)find("_NETRBClientDestroy", framework);
+    if (!create || !getExt || !destroy) return nil;
+
+    void *client = create(kCFAllocatorDefault, CFSTR("toggletether"), NULL, NULL);
+    if (!client) return nil;
+    char name[16] = {0};
+    bool ok = getExt(client, name);
+    destroy(client);
+    if (!ok || !name[0]) return nil;
+    return @(name);
+}
+
+static int hotspotStateFromSystem(void) {    void *h = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration",
                      RTLD_LAZY);
     if (!h) return -1;
     void *(*create)(CFAllocatorRef, CFStringRef, void *, void *) =
@@ -493,6 +511,8 @@ static void handleDiag(void) {
 
     int st = hotspotStateFromSystem();
     emit(@"\n[热点状态]\n  %d（1023 = 开，1022 = 关，-1 = 读不到）\n", st);
+
+    emit(@"\n[netrb 实际外部接口]\n  %@\n", netrbExtName() ?: @"(读不到：沙盒终端没有 netrb 权限，插件日志里另有记录)");
 
     emitLogTail();
 
