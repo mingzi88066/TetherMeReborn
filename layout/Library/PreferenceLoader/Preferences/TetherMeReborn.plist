@@ -17,15 +17,15 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>Personal Hotspot</string>
+			<string>个人热点</string>
 			<key>footerText</key>
-			<string>Makes iOS treat every carrier as tethering-enabled: the Personal Hotspot menu appears and the hotspot starts on the phone APN, so carriers see ordinary phone traffic.</string>
+			<string>让 iOS 把当前运营商视为已开通共享：设置里会出现「个人热点」入口，共享流量走手机自己上网用的 APN，运营商侧看到的就是普通手机流量。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSSwitchCell</string>
 			<key>label</key>
-			<string>Enable</string>
+			<string>启用</string>
 			<key>defaults</key>
 			<string>com.tmr.tethermereborn</string>
 			<key>key</key>
@@ -37,9 +37,9 @@
 			<key>cell</key>
 			<string>PSSwitchCell</string>
 			<key>label</key>
-			<string>Share Over Phone APN</string>
+			<string>共享走手机 APN</string>
 			<key>footerText</key>
-			<string>Rewrites the carrier's tethering APN to the one your phone uses for normal data.</string>
+			<string>把运营商指定的共享专用 APN 改写为手机日常上网用的 APN。</string>
 			<key>defaults</key>
 			<string>com.tmr.tethermereborn</string>
 			<key>key</key>
@@ -51,9 +51,9 @@
 			<key>cell</key>
 			<string>PSSwitchCell</string>
 			<key>label</key>
-			<string>Show Blue Bar</string>
+			<string>显示蓝色状态条</string>
 			<key>footerText</key>
-			<string>Show the blue "Personal Hotspot" status bar while tethering.</string>
+			<string>共享期间显示蓝色的「个人热点」状态条。</string>
 			<key>defaults</key>
 			<string>com.tmr.tethermereborn</string>
 			<key>key</key>
@@ -66,15 +66,15 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>Data Source</string>
+			<string>共享上联</string>
 			<key>footerText</key>
-			<string>Share a different connection instead of cellular. Changes apply the next time the hotspot starts.</string>
+			<string>不用蜂窝数据，改为共享其他连接。改动在下次热点启动时生效。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSSwitchCell</string>
 			<key>label</key>
-			<string>Override Data Source</string>
+			<string>改写共享上联</string>
 			<key>defaults</key>
 			<string>com.tmr.tethermereborn</string>
 			<key>key</key>
@@ -86,15 +86,13 @@
 			<key>cell</key>
 			<string>PSLinkListCell</string>
 			<key>label</key>
-			<string>Share From</string>
+			<string>共享来源</string>
 			<key>defaults</key>
 			<string>com.tmr.tethermereborn</string>
 			<key>key</key>
 			<string>sourceInterface</string>
 			<key>default</key>
 			<string>pdp_ip0</string>
-			<key>defaults</key>
-			<string>com.tmr.tethermereborn</string>
 			<key>detail</key>
 			<string>PSListItemsController</string>
 			<key>validValues</key>
@@ -106,10 +104,10 @@
 			</array>
 			<key>validTitles</key>
 			<array>
-				<string>Cellular</string>
+				<string>蜂窝数据</string>
 				<string>Wi-Fi</string>
-				<string>USB Ethernet</string>
-				<string>Other Ethernet</string>
+				<string>USB 以太网</string>
+				<string>其他以太网</string>
 			</array>
 		</dict>
 
@@ -117,15 +115,15 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>Wi-Fi Options</string>
+			<string>Wi-Fi 选项</string>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSSwitchCell</string>
 			<key>label</key>
-			<string>Keep Broadcasting</string>
+			<string>持续广播</string>
 			<key>footerText</key>
-			<string>Keep the hotspot visible to nearby devices instead of letting iOS hide it when nobody is connected.</string>
+			<string>没有设备连接时也让热点对附近设备可见，而不是由 iOS 自动隐藏。</string>
 			<key>defaults</key>
 			<string>com.tmr.tethermereborn</string>
 			<key>key</key>
@@ -137,9 +135,9 @@
 			<key>cell</key>
 			<string>PSSwitchCell</string>
 			<key>label</key>
-			<string>Share Over USB Only</string>
+			<string>仅通过 USB 共享</string>
 			<key>footerText</key>
-			<string>Do not advertise the hotspot over Wi-Fi; USB and Bluetooth keep working.</string>
+			<string>不通过 Wi-Fi 广播热点，USB 与蓝牙不受影响。</string>
 			<key>defaults</key>
 			<string>com.tmr.tethermereborn</string>
 			<key>key</key>
@@ -152,15 +150,15 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>Diagnostics</string>
+			<string>诊断</string>
 			<key>footerText</key>
-			<string>While enabled, the tweak writes every carrier-bundle key it sees to the system log. Read it with Console.app or "log stream --predicate 'eventMessage CONTAINS \"TetherMeReborn\"'".</string>
+			<string>开启后，本插件会把读到的每个运营商配置键写入系统日志。可用「控制台」App 查看，或执行：log stream --predicate 'eventMessage CONTAINS "TetherMeReborn"'</string>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSSwitchCell</string>
 			<key>label</key>
-			<string>Debug Logging</string>
+			<string>调试日志</string>
 			<key>defaults</key>
 			<string>com.tmr.tethermereborn</string>
 			<key>key</key>

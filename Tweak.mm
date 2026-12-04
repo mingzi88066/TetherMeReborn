@@ -89,7 +89,7 @@ static TMRMSHookFunction_t TMRGetMSHookFunction(void) {
             if (!ellekit) ellekit = dlopen("/usr/lib/libsubstrate.dylib", RTLD_LAZY);
             if (ellekit) fn = (TMRMSHookFunction_t)dlsym(ellekit, "MSHookFunction");
         }
-        if (!fn) TMRLOG(@"MSHookFunction not available in this process");
+        if (!fn) TMRLOG(@"当前进程拿不到 MSHookFunction，跳过 hook");
     }
     return fn;
 }
@@ -110,14 +110,14 @@ static BOOL TMRHookSymbolRaw(void *symbol, void *replace, void **orig, const cha
     TMRMSHookFunction_t hook = TMRGetMSHookFunction();
     if (!hook) return NO;
     hook(symbol, replace, orig);
-    TMRLOG(@"hooked %s (%p)", name, symbol);
+    TMRLOG(@"已挂载 %s (%p)", name, symbol);
     return YES;
 }
 
 static BOOL TMRHookSymbol(const char *name, void *replace, void **orig) {
     void *sym = TMRFindSymbol(name);
     if (!sym) {
-        TMRLOG(@"%@ not present", [NSString stringWithUTF8String:name]);
+        TMRLOG(@"%@ 不存在（可能已改名或未加载）", [NSString stringWithUTF8String:name]);
         return NO;
     }
     return TMRHookSymbolRaw(sym, replace, orig, name);
@@ -190,7 +190,7 @@ static void TMRPatchDictionaryInPlace(CFMutableDictionaryRef m, int depth) {
         CFTypeID t = CFGetTypeID(v);
         if (t == CFBooleanGetTypeID()) {
             if (v == kCFBooleanFalse && TMRKeyLooksLikeTetherKey(k)) {
-                TMRLOG(@"force %@ = true", (__bridge NSString *)k);
+                TMRLOG(@"强制 %@ = true", (__bridge NSString *)k);
                 CFDictionarySetValue(m, k, kCFBooleanTrue);
             }
         } else if (t == CFDictionaryGetTypeID()) {
@@ -204,7 +204,7 @@ static void TMRPatchDictionaryInPlace(CFMutableDictionaryRef m, int depth) {
                    && TMRStrContains(k, CFSTR("apn"))) {
             CFMutableArrayRef patched = TMRPatchAPNArray((CFArrayRef)v);
             if (patched) {
-                TMRLOG(@"rewrote APN list for key %@", (__bridge NSString *)k);
+                TMRLOG(@"已改写 APN 列表（键 %@）", (__bridge NSString *)k);
                 CFDictionarySetValue(m, k, patched);
                 CFRelease(patched);
             }
@@ -224,7 +224,7 @@ static CFTypeRef TMRPatchCarrierValue(CFStringRef key, CFTypeRef value) {
 
     if (t == CFBooleanGetTypeID()) {
         if (value == kCFBooleanFalse && TMRKeyLooksLikeTetherKey(key)) {
-            TMRLOG(@"%@ -> true", (__bridge NSString *)key);
+            TMRLOG(@"%@ → true", (__bridge NSString *)key);
             CFRetain(kCFBooleanTrue);
             return kCFBooleanTrue;
         }
@@ -245,7 +245,7 @@ static CFTypeRef TMRPatchCarrierValue(CFStringRef key, CFTypeRef value) {
         TMRStrContains(key, CFSTR("entitlement"))) {
         CFDictionarySetValue(m, CFSTR("AllowTethering"), kCFBooleanTrue);
         CFDictionarySetValue(m, CFSTR("SupportsPersonalHotspot"), kCFBooleanTrue);
-        TMRLOG(@"injected AllowTethering into %@",
+        TMRLOG(@"已向 %@ 注入 AllowTethering",
                key ? (__bridge NSString *)key : @"(nil)");
     }
 
@@ -325,7 +325,7 @@ static CFMutableDictionaryRef TMRRewriteUpstream(CFDictionaryRef dict) {
 
     in_addr_t addr = 0, mask = 0;
     if (!TMRInterfaceIPv4(want.UTF8String, &addr, &mask)) {
-        TMRLOG(@"share-from %@: no IPv4 address, keeping %@", want, (__bridge NSString *)ifName);
+        TMRLOG(@"共享上联 %@ 没有 IPv4 地址，保持 %@", want, (__bridge NSString *)ifName);
         return NULL;
     }
 
@@ -342,7 +342,7 @@ static CFMutableDictionaryRef TMRRewriteUpstream(CFDictionaryRef dict) {
         CFDictionarySetValue(m, CFSTR("interfaceMask"), (__bridge CFStringRef)maskStr);
         CFDictionarySetValue(m, CFSTR("networkMask"), (__bridge CFStringRef)maskStr);
     }
-    TMRLOG(@"share-from override: %@ -> %@ (%@/%@)",
+    TMRLOG(@"共享上联改写：%@ → %@ (%@/%@)",
            (__bridge NSString *)ifName, want, addrStr, maskStr);
     return m;
 }
@@ -427,12 +427,12 @@ static void tmr_setTethering(id self, SEL _cmd, BOOL on, long long devices) {
 
 static void TMRInstallSpringBoardHooks(void) {
     Class cls = objc_getClass("SBTelephonyManager");
-    if (!cls) { TMRLOG(@"SBTelephonyManager missing"); return; }
+    if (!cls) { TMRLOG(@"找不到 SBTelephonyManager"); return; }
     SEL sel = NSSelectorFromString(@"_setIsNetworkTethering:withNumberOfDevices:");
     Method m = class_getInstanceMethod(cls, sel);
-    if (!m) { TMRLOG(@"tethering setter missing"); return; }
+    if (!m) { TMRLOG(@"找不到共享状态设置方法"); return; }
     tmr_origSetTethering = method_setImplementation(m, (IMP)tmr_setTethering);
-    TMRLOG(@"hooked SBTelephonyManager tethering setter");
+    TMRLOG(@"已挂载 SBTelephonyManager 共享状态设置方法");
 }
 
 /* ─────────────────────────  entry point  ───────────────────────── */
@@ -464,7 +464,7 @@ static void TMRImageAdded(const struct mach_header *mh, intptr_t slide) {
 __attribute__((constructor)) static void TMRInit(void) {
     @autoreleasepool {
         NSString *proc = TMRProcessName();
-        TMRLOG(@"loaded into %@", proc);
+        TMRLOG(@"已注入 %@", proc);
 
         _dyld_register_func_for_add_image(TMRImageAdded);
 

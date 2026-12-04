@@ -133,7 +133,11 @@ make package THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1
 
 ---
 
-## 5. 安装与使用
+## 5. 界面语言
+
+设置面板、`toggletether` 的提示与运行日志均为简体中文；产品名 `TetherMe Reborn` 与命令行参数（`on` / `off` / `status` / `toggle`）保持英文，便于写脚本。
+
+## 6. 安装与使用
 
 1. 用 Sileo / Zebra / Filza 安装 deb，或 `dpkg -i`；
 2. 安装脚本会重启 `CommCenter`、`misd`、`SpringBoard`；
@@ -156,17 +160,17 @@ log stream --predicate 'eventMessage CONTAINS "TetherMeReborn"' --level debug
 
 ---
 
-## 6. 已知限制（请务必阅读）
+## 7. 已知限制（请务必阅读）
 
 * **未在真机验证。** 本仓库的代码在本地编译通过、结构校验通过，但作者没有 iOS 17 设备可实测。首次安装请先用 `toggletether status` 与日志确认 hook 是否命中。
-* 原版二进制经过 CFF 混淆 + 字符串加密，**hook 符号名是根据残留常量与公开 API 推断的**，不是从原二进制里直接抠出来的。若 iOS 17 上某个符号改名，日志会打印 `… not present`，按日志改 `Tweak.mm` 中的符号名即可。
+* 原版二进制经过 CFF 混淆 + 字符串加密，**hook 符号名是根据残留常量与公开 API 推断的**，不是从原二进制里直接抠出来的。若 iOS 17 上某个符号改名，日志会打印 `… 不存在（可能已改名或未加载）`，按日志改 `Tweak.mm` 中的符号名即可。
 * **Share From（改写上联）为实验性功能**：默认关闭。开启后仅改写 netrb 传给 misd 的接口名与地址，未额外下发 PF NAT/DHCP 规则；把 Wi-Fi 作为上联的完整实现（PF NAT + bootpd 网关改写）可参考 [iOS-WiFi-tether](https://github.com/scog3/iOS-WiFi-tether)。
 * 「Keep Broadcasting」目前只保存开关值，尚未实现"无客户端时维持广播"的定时器逻辑。
 * roothide 下 deb 安装到 `tweaksupport` 根，因此包内使用 rootful 路径布局（`/Library/MobileSubstrate/...`），由 roothide 的 dpkg 重定向，这是 roothide 包的标准做法。
 
 ---
 
-## 7. 合规说明
+## 8. 合规说明
 
 * 本项目**不包含**原版任何二进制、图片或字符串资源，仅参考其公开行为重写；
 * 仅用于你本人持有的设备、你本人有权使用的 SIM 卡；

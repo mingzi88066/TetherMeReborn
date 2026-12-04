@@ -1,11 +1,11 @@
 /*
- * toggletether — switch Personal Hotspot on/off from a shell.
+ * toggletether — 在命令行开关「个人热点」。
  *
- *   toggletether            toggle
- *   toggletether on|off     set
- *   toggletether status     print state (1023 = on, 1022 = off)
+ *   toggletether            切换
+ *   toggletether on|off     直接开 / 关
+ *   toggletether status     打印状态（1023 = 已开，1022 = 已关）
  *
- * Same two private calls TetherMe's original /usr/bin/toggleTether used:
+ * 与原版 TetherMe 的 /usr/bin/toggleTether 使用同一组私有接口：
  *   NETRBClientSetGlobalServiceState(client, 1023/1022)
  *   WiFiManagerClientSetMISDiscoveryState(manager, on)
  */
@@ -47,13 +47,13 @@ int main(int argc, char **argv) {
         NETRBDestroy_t destroy = (NETRBDestroy_t)find("_NETRBClientDestroy", framework);
 
         if (!create || !setState) {
-            fprintf(stderr, "toggletether: Netrb framework unavailable\n");
+            fprintf(stderr, "toggletether: 无法加载 Netrb 框架\n");
             return 2;
         }
 
         void *client = create(kCFAllocatorDefault, CFSTR("toggleTether"), NULL, NULL);
         if (!client) {
-            fprintf(stderr, "toggletether: could not create Netrb client\n");
+            fprintf(stderr, "toggletether: 创建 Netrb 客户端失败\n");
             return 2;
         }
 
@@ -72,15 +72,15 @@ int main(int argc, char **argv) {
             if (destroy) destroy(client);
             return current == MIS_ON ? 0 : 1;
         } else {
-            fprintf(stderr, "usage: toggletether [on|off|status|toggle]\n");
+            fprintf(stderr, "用法: toggletether [on|off|status|toggle]\n");
             if (destroy) destroy(client);
             return 64;
         }
 
         int rc = setState(client, want ? MIS_ON : MIS_OFF, NULL);
-        if (rc != 0) fprintf(stderr, "toggletether: SetGlobalServiceState -> %d\n", rc);
+        if (rc != 0) fprintf(stderr, "toggletether: SetGlobalServiceState 返回 %d\n", rc);
 
-        /* Keep Wi-Fi discovery in sync, exactly like the original binary. */
+        /* 同步 Wi-Fi 广播状态，与原版二进制行为一致。 */
         void *wifi = dlopen("/System/Library/PrivateFrameworks/MobileWiFi.framework/MobileWiFi",
                             RTLD_LAZY);
         WiFiManagerCreate_t wifiCreate = (WiFiManagerCreate_t)find("WiFiManagerClientCreate",
