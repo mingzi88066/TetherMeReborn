@@ -226,7 +226,6 @@ static CFTypeRef TMRPatchCarrierValue(CFStringRef key, CFTypeRef value) {
         if (value == kCFBooleanFalse && TMRKeyLooksLikeTetherKey(key)) {
             TMRLOG(@"%@ -> true", (__bridge NSString *)key);
             CFRetain(kCFBooleanTrue);
-            CFRelease(value);
             return kCFBooleanTrue;
         }
         return value;
@@ -250,7 +249,10 @@ static CFTypeRef TMRPatchCarrierValue(CFStringRef key, CFTypeRef value) {
                key ? (__bridge NSString *)key : @"(nil)");
     }
 
-    CFRelease(value);
+    /* Copy…() normally hands us +1, but some private implementations return
+     * a cached object; only drop our reference when it is clearly not the
+     * sole owner, so a wrong assumption can never over-release. */
+    if (CFGetRetainCount(value) > 1) CFRelease(value);
     return m;
 }
 
