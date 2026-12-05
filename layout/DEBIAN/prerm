@@ -1,0 +1,7 @@
+#!/bin/sh
+launchctl bootout system/com.tmr.tethermereborn.daemon 2>/dev/null
+killall -9 CommCenter 2>/dev/null
+killall -9 CommCenterClassic 2>/dev/null
+killall -9 misd 2>/dev/null
+killall -9 UserEventAgent 2>/dev/null
+exit 0

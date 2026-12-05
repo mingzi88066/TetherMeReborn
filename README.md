@@ -6,6 +6,33 @@ TetherMe（`net.tetherme.tetherme8` 2.1.1，作者 Sam Bingner）的现代重实
 >
 > 原版逐条反汇编记录见 **[docs/reverse-2.1.1.md](docs/reverse-2.1.1.md)**（`toggleTether` 六个函数的完整还原、注入范围、上联字典的六个键、设置面板的 `MISManager` / `_shareFrom`）。
 
+## 1.10.0：加一个不依赖注入的守护进程
+
+1.9.0 的 hook 要成立，前提是 tweak 能注进 **misd**。隐根环境下系统守护进程的注入经常静默失败——那时所有 hook 都不存在，日志里连一行都不会有，看起来就跟"改了没用"一模一样。
+
+1.10.0 补了一条完全不依赖注入的路：
+
+- 装一个 LaunchDaemon（`com.tmr.tethermereborn.daemon`），以 root 拉起 `toggletether daemon`；
+- 每 1–3 秒检查：热点内部接口在不在、默认路由是不是走隧道；
+- 一旦发现 `com.apple.internet-sharing/base_v4` 这个 anchor 里还留着 `pdp_ip0` 或 `rtable`，就用我们的规则整体覆盖：
+
+```
+scrub on bridge100 all no-df max-mss 1410 fragment reassemble
+nat on utun7 inet from 172.20.10.0/28 to any -> 198.18.0.1
+pass on bridge100 all flags any keep state
+pass on utun7 all flags keep state
+```
+
+没有 `rtable 2`，客户端流量就在主表里查路由，默认路由是隧道就进隧道。
+
+- 日志写到 **`/var/mobile/Media/TetherMeReborn-daemon.log`**——「文件」App 里「我的 iPhone」直接能打开，不用 Filza；
+- `toggletether diag` 新增 `[守护进程]` 段，直接把这 25 行日志打出来；
+- 安装脚本会把 jbroot 的真实路径写进 launchd plist（隐根下 `/usr/bin` 是重定向后的虚拟路径，launchd 按字面量找不到）。
+
+这一版之后，定位问题不再靠猜：打开「文件」App 看那两个 `.log`，第一行就会写清楚是"没注入"还是"注入了但路由不对"。
+
+---
+
 ## 1.9.0：找到真正的堵点了——`rtable 2`
 
 前面 1.2～1.8 全都没用，因为漏了一个东西。misd 每次开热点，都会用 PacketFilter.framework 的事务接口往 `com.apple.internet-sharing/base_v4` 装一组规则，其中两条是：

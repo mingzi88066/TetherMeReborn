@@ -5,4 +5,28 @@ killall -9 CommCenterClassic 2>/dev/null
 killall -9 misd 2>/dev/null
 killall -9 UserEventAgent 2>/dev/null
 killall -9 SpringBoard 2>/dev/null
+
+# 兜底守护进程：不依赖注入，root 轮询热点状态并覆盖 misd 的 pf 规则。
+# 隐根环境里 /usr/bin 是 jbroot 重定向后的虚拟路径，launchd 直接按字面量
+# 找不到二进制，所以这里把真实路径写进 plist。
+PLIST=/Library/LaunchDaemons/com.tmr.tethermereborn.daemon.plist
+BIN=/usr/bin/toggletether
+for d in /var/containers/Bundle/Application/.jbroot-*; do
+    if [ -x "$d/usr/bin/toggletether" ]; then
+        BIN="$d/usr/bin/toggletether"
+        break
+    fi
+done
+
+if [ -f "$PLIST" ]; then
+    sed -i "s#<string>/usr/bin/toggletether</string>#<string>$BIN</string>#" "$PLIST" 2>/dev/null
+fi
+
+launchctl bootout system/com.tmr.tethermereborn.daemon 2>/dev/null
+launchctl bootstrap system "$PLIST" 2>/dev/null
+launchctl enable system/com.tmr.tethermereborn.daemon 2>/dev/null
+launchctl kickstart -k system/com.tmr.tethermereborn.daemon 2>/dev/null
+
+echo "TetherMeReborn: daemon -> $BIN" >> /var/mobile/Media/TetherMeReborn-daemon.log 2>/dev/null
+
 exit 0

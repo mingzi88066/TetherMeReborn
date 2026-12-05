@@ -241,6 +241,7 @@ static xpc_object_t buildInterfaceParam(NSString *ifname, NSString **usedOut) {
 
 /* emit 定义在诊断段，这里先声明一下，pf 的规则导出要用。 */
 static void emit(NSString *fmt, ...);
+static NSString *defaultRouteInterface(void);
 
 /* ─────────────────────── pf 兜底 ───────────────────────
  *
@@ -383,6 +384,166 @@ static void dumpPFRules(void) {
     } else {
         emit(@"  (空：要么被拦掉了，要么沙盒终端不让读)\n");
     }
+}
+
+/* ──────────────  守护模式：不依赖任何进程注入  ──────────────
+ *
+ * 前面的方案全指望 tweak 能注进 misd / netrb。一旦隐根环境下系统守护
+ * 进程注入失败，所有 hook 都不存在，日志里也不会留下任何痕迹。
+ *
+ * 这个守护进程由 launchd 以 root 拉起，自己轮询：热点起来了、默认路由
+ * 在隧道上，就直接把 misd 那套 `nat on pdp_ip0` / `rtable 2` 的 anchor
+ * 覆盖成我们的规则。它不需要 hook 任何东西，只要求 root + pfctl。
+ */
+
+static NSString *gDaemonLog;
+
+static void dlog(NSString *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *line = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+
+    NSDateFormatter *f = [[NSDateFormatter alloc] init];
+    f.dateFormat = @"HH:mm:ss";
+    NSString *stamp = [f stringFromDate:[NSDate date]];
+
+    NSString *out = [NSString stringWithFormat:@"[%@] %@\n", stamp, line];
+    fputs(out.UTF8String, stderr);
+    fflush(stderr);
+
+    if (!gDaemonLog) {
+        NSArray *cands = @[ @"/var/mobile/Media/TetherMeReborn-daemon.log",
+                            @"/var/mobile/Library/Logs/TetherMeReborn-daemon.log",
+                            @"/tmp/TetherMeReborn-daemon.log" ];
+        for (NSString *p in cands) {
+            [[NSFileManager defaultManager] createDirectoryAtPath:[p stringByDeletingLastPathComponent]
+                                      withIntermediateDirectories:YES attributes:nil error:NULL];
+            if (access([[p stringByDeletingLastPathComponent] UTF8String], W_OK) == 0) {
+                gDaemonLog = p;
+                break;
+            }
+        }
+    }
+    if (!gDaemonLog) return;
+    struct stat st;
+    if (stat(gDaemonLog.UTF8String, &st) == 0 && st.st_size > 256 * 1024) unlink(gDaemonLog.UTF8String);
+    FILE *fp = fopen(gDaemonLog.UTF8String, "a");
+    if (!fp) return;
+    fputs(out.UTF8String, fp);
+    fclose(fp);
+}
+
+/* 当前 anchor 里是不是还留着 misd 那套把流量钉在蜂窝上的规则 */
+static BOOL anchorNeedsFix(void) {
+    NSString *tmp = @"/tmp/.tmr_anchor_check";
+    runTool(@"/bin/sh", @[ @"-c",
+        [NSString stringWithFormat:@"/sbin/pfctl -a com.apple.internet-sharing/base_v4 -sn > %@ 2>&1; "
+                                   @"/sbin/pfctl -a com.apple.internet-sharing/base_v4 -sr >> %@ 2>&1", tmp, tmp] ]);
+    NSString *txt = [NSString stringWithContentsOfFile:tmp encoding:NSUTF8StringEncoding error:NULL];
+    if (!txt.length) return NO;           /* 读不到就别乱动 */
+    if ([txt containsString:@"pdp_ip0"]) return YES;
+    if ([txt containsString:@"rtable"]) return YES;
+    return NO;
+}
+
+/* 用我们的规则整体替换 misd 的 anchor：去掉 rtable 2，NAT 改到隧道 */
+static BOOL overwriteShareAnchor(NSString *tunnel, NSString *share,
+                                 NSString *pool, NSString *tunIP) {
+    NSMutableString *conf = [NSMutableString string];
+    [conf appendString:@"# TetherMe Reborn daemon —— 覆盖 misd 的共享规则\n"];
+    [conf appendFormat:@"scrub on %@ all no-df max-mss 1410 fragment reassemble\n", share];
+    [conf appendFormat:@"nat on %@ inet from %@ to any -> %@\n", tunnel, pool, tunIP];
+    [conf appendFormat:@"pass on %@ all flags any keep state\n", share];
+    [conf appendFormat:@"pass on %@ all flags keep state\n", tunnel];
+
+    NSString *path = @"/tmp/.tmr_share_anchor.pf";
+    NSError *err = nil;
+    if (![conf writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&err]) {
+        dlog(@"写规则失败：%@", err.localizedDescription);
+        return NO;
+    }
+    int rc = runTool(@"/sbin/pfctl",
+                     @[ @"-a", @"com.apple.internet-sharing/base_v4", @"-f", path ]);
+    if (rc != 0) {
+        dlog(@"覆盖 anchor 失败（pfctl 返回 %d）", rc);
+        return NO;
+    }
+    return YES;
+}
+
+static int runDaemon(void) {
+    setvbuf(stderr, NULL, _IONBF, 0);
+    dlog(@"守护进程启动（pid %d，uid %d）", getpid(), geteuid());
+
+    if (geteuid() != 0) dlog(@"警告：不是 root，pfctl 会被拒绝");
+    if (access("/sbin/pfctl", X_OK) != 0) dlog(@"警告：/sbin/pfctl 不存在或不可执行");
+
+    /* 启动时先打一份完整现场，不用等热点，方便一次定位 */
+    {
+        in_addr_t sa = 0, sm = 0;
+        NSString *share = shareInterface(&sa, &sm);
+        NSString *tun = pickVPNInterface();
+        NSString *def = defaultRouteInterface();
+        dlog(@"现场：内部接口=%@ 隧道=%@ 默认路由=%@",
+             share ?: @"(无)", tun ?: @"(无)", def ?: @"(读不到)");
+        dlog(@"现场：热点 anchor %@", anchorNeedsFix() ? @"仍含 pdp_ip0/rtable（需要覆盖）" : @"干净或读不到");
+    }
+
+    NSString *lastSig = @"";
+    int tick = 0;
+
+    while (1) {
+        @autoreleasepool {
+            tick++;
+            in_addr_t sa = 0, sm = 0;
+            NSString *share = shareInterface(&sa, &sm);
+            NSString *tun = pickVPNInterface();
+            NSString *def = defaultRouteInterface();
+            BOOL defIsTun = def.length && isTunnel(def.UTF8String);
+            BOOL ok = NO;
+
+            if (share.length && tun.length && defIsTun) {
+                if (anchorNeedsFix()) {
+                    int bits = 0;
+                    for (uint32_t m = ntohl(sm); m & 0x80000000u; m <<= 1) bits++;
+                    if (bits <= 0 || bits > 32) bits = 28;
+                    NSString *pool = [NSString stringWithFormat:@"%@/%d", ipStr(sa & sm), bits];
+                    NSString *tunIP = nil;
+                    in_addr_t ta = 0, tm = 0, tp = 0;
+                    if (interfaceIPv4(tun.UTF8String, &ta, &tm, &tp)) tunIP = ipStr(ta);
+                    if (tunIP.length) {
+                        ok = overwriteShareAnchor(tun, share, pool, tunIP);
+                        if (ok) dlog(@"已覆盖：%@ (%@) → %@ (%@)", pool, share, tun, tunIP);
+                    }
+                } else {
+                    ok = YES;
+                }
+            }
+
+            /* 只在状态变化时写日志，避免刷屏 */
+            NSString *sig = [NSString stringWithFormat:@"%@|%@|%d|%d",
+                             share ?: @"-", tun ?: @"-", (int)defIsTun, (int)ok];
+            if (![sig isEqualToString:lastSig]) {
+                lastSig = sig;
+                if (!share.length) {
+                    dlog(@"状态：热点未开（没有 172.20.10.x 的内部接口）");
+                } else if (!tun.length) {
+                    dlog(@"状态：热点已开，但没有可用隧道，保持系统原样");
+                } else if (!defIsTun) {
+                    dlog(@"状态：热点 %@，隧道 %@，但默认路由不在隧道上（VPN 可能是分应用模式），不干预",
+                         share, tun);
+                } else {
+                    dlog(@"状态：热点 %@，隧道 %@（%@），默认路由已走隧道，转发规则%@",
+                         share, tun, def ?: @"?", ok ? @"就位" : @"未能写入");
+                }
+            }
+
+            /* 前 30 秒每 1 秒一趟，之后 3 秒一趟 */
+            sleep(tick > 30 ? 3 : 1);
+        }
+    }
+    return 0;
 }
 
 static int handlePFCommand(int argc, char **argv) {
@@ -619,16 +780,21 @@ static void emitLogTail(void) {
     emit(@"\n[插件日志]\n");
     /* 插件除了写文件，还会把最后几十行镜像到偏好域的 lastLog 键。
      * 沙盒终端读不到 /var/mobile，但读偏好是允许的，所以两条路都走。 */
-    NSString *log = [NSString stringWithContentsOfFile:@"/var/mobile/Library/Logs/TetherMeReborn.log"
-                                             encoding:NSUTF8StringEncoding error:NULL];
+    NSString *log = nil;
     NSString *source = @"文件";
+    for (NSString *p in @[ @"/var/mobile/Media/TetherMeReborn.log",
+                           @"/var/mobile/Library/Logs/TetherMeReborn.log",
+                           @"/var/tmp/TetherMeReborn.log" ]) {
+        log = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:NULL];
+        if (log.length) { source = p; break; }
+    }
     if (!log.length) {
         log = readPref(@"lastLog");
         source = @"偏好通道";
     }
     if (!log.length) {
         emit(@"  （读不到日志：终端若为沙盒应用属正常；也可能插件没被注入）\n");
-        emit(@"  可到「设置 → 通用 → VPN与设备管理」看插件是否生效，或用 Filza 打开\n");
+        emit(@"  用「文件」App 打开「我的 iPhone → TetherMeReborn.log」，或 Filza 打开\n");
         emit(@"  /var/mobile/Library/Logs/TetherMeReborn.log\n");
         return;
     }
@@ -690,6 +856,24 @@ static void handleDiag(void) {
 
     emit(@"\n[pf 兜底规则]\n");
     dumpPFRules();
+
+    emit(@"\n[守护进程]\n");
+    {
+        NSString *dl = @"/var/mobile/Media/TetherMeReborn-daemon.log";
+        struct stat st;
+        if (stat(dl.UTF8String, &st) == 0) {
+            emit(@"  日志 %s（%lld 字节，最后修改 %s）\n", dl.UTF8String, (long long)st.st_size,
+                 ctime(&st.st_mtime));
+            NSString *txt = [NSString stringWithContentsOfFile:dl encoding:NSUTF8StringEncoding error:NULL];
+            NSArray *ls = [txt componentsSeparatedByString:@"\n"];
+            NSUInteger s0 = ls.count > 25 ? ls.count - 25 : 0;
+            for (NSUInteger k = s0; k < ls.count; k++)
+                if ([ls[k] length]) emit(@"  %@\n", ls[k]);
+        } else {
+            emit(@"  没看到 %@：daemon 没起来（roothide 下 launchd 路径可能没解析对）\n", dl);
+            emit(@"  可手动跑：toggletether daemon &  （root 终端）\n");
+        }
+    }
 
     emitLogTail();
 
@@ -754,6 +938,9 @@ static int handleFix(void) {
 
 int main(int argc, char **argv) {
     @autoreleasepool {
+        if (argc >= 2 && strcmp(argv[1], "daemon") == 0) {
+            return runDaemon();
+        }
         if (argc >= 2 && strcmp(argv[1], "source") == 0) {
             return handleSourceCommand(argc, argv);
         }

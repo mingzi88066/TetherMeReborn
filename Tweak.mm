@@ -98,9 +98,11 @@ extern int sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp,
 static NSArray *TMRLogPaths(void) {
     static NSArray *paths;
     if (!paths) {
+        /* Media 放第一位：「文件」App 里的「我的 iPhone」直接能打开，
+         * 用户不用装 Filza 也能把日志截图发过来。Library/Logs 留给常规情况。 */
         paths = @[
-            @"/var/mobile/Library/Logs/TetherMeReborn.log",
             @"/var/mobile/Media/TetherMeReborn.log",
+            @"/var/mobile/Library/Logs/TetherMeReborn.log",
             @"/var/tmp/TetherMeReborn.log",
             @"/tmp/TetherMeReborn.log",
         ];
