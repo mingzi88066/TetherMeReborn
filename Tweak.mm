@@ -737,6 +737,7 @@ static int TMRRunTool(NSString *path, NSArray<NSString *> *args) {
 #define TMR_PF_RULE    @"/var/mobile/Library/Preferences/com.tmr.sharevpn.pf"
 
 /* 把「热点客户端 → 隧道」写成 pf 规则并加载。tunnel 为 nil 时只清理。 */
+static BOOL TMRApplyPFRules(NSString *tunnel) __attribute__((unused));
 static BOOL TMRApplyPFRules(NSString *tunnel) {
     if (!tunnel.length || !TMRIsTunnel(tunnel.UTF8String)) return NO;
 
@@ -791,6 +792,7 @@ static BOOL TMRApplyPFRules(NSString *tunnel) {
     return YES;
 }
 
+static void TMRClearPFRules(void) __attribute__((unused));
 static void TMRClearPFRules(void) {
     if (access("/sbin/pfctl", X_OK) != 0) return;
     int rc = TMRRunTool(@"/sbin/pfctl", @[ @"-a", TMR_PF_ANCHOR, @"-F", @"all" ]);
@@ -799,35 +801,15 @@ static void TMRClearPFRules(void) {
 
 /* 一个 netrb client 只能 start 一次（服务端会记 "client already started a
  * service"），所以「先关热点状态、事后拿同一个 client 重指」这条路走不通。
- * 真正的机会只有一处：系统自己调 StartService 的那一瞬——见 tmr_startService。 */
+ * 真正的机会只有一处：系统自己调 StartService 的那一瞬——见 tmr_startService。
+ *
+ * 注意：这里绝对不能在系统进程里 fork pfctl。misd/sharingd 对 fork 有限制，
+ * 一旦阻塞会把热点进程拖死，进而触发看门狗。pf 规则只保留给
+ * toggletether pf 手动执行（独立进程，随时可 Ctrl-C）。 */
 static void TMRRepointUpstream(void *client) {
     (void)client;
     if (!TMRShareVPNEnabled()) return;
-    if (!TMRBoolPref(CFSTR("pfFallback"), NO)) {
-        TMRLOG(@"pf 兜底已在设置里关闭，只依赖 netrb 的 extName");
-        return;
-    }
-
-    /* SetGlobalServiceState 和 StartService 可能连着来，别叠一堆定时器 */
-    static CFAbsoluteTime lastArmed;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (now - lastArmed < 2.0) return;
-    lastArmed = now;
-
-    /* netrb 建 bridge100、起 DHCP、下发 pf 规则要一两秒，等它落地再上兜底，
-     * 否则会被 netrb 后续的规则刷新覆盖。延迟里重新解析一次接口，避免
-     * 这期间 VPN 重连换了 utun 编号。 */
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
-                   dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        @autoreleasepool {
-            NSString *want = TMRResolveSource();
-            if (!want.length) {
-                TMRLOG(@"pf 兜底：此刻没有可用隧道，跳过（热点按原上联运行）");
-                return;
-            }
-            TMRApplyPFRules(want);
-        }
-    });
+    TMRLOG(@"热点已开：上联由 StartService 改写；内核兜底请手动执行 toggletether pf");
 }
 
 static bool tmr_setGlobalServiceState(void *client, int state) {
@@ -837,10 +819,9 @@ static bool tmr_setGlobalServiceState(void *client, int state) {
     if (state == 1023 && TMRShareVPNEnabled()) {
         TMRRepointUpstream(client);
     } else if (state == 1022) {
-        /* 关热点就把兜底规则撤掉，避免残留规则影响下次或影响其它共享方式 */
-        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-            @autoreleasepool { TMRClearPFRules(); }
-        });
+        /* 关热点时不在这里 fork pfctl，只留一行日志；规则用
+         * toggletether pf off 手动清。 */
+        TMRLOG(@"热点已关：如需清理内核规则，执行 toggletether pf off");
     }
     return r;
 }

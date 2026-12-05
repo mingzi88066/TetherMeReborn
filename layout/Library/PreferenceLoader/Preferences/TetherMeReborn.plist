@@ -74,24 +74,12 @@
 			<true/>
 			<key>defaults</key>
 			<string>com.tmr.tethermereborn</string>
+			<key>footerText</key>
+			<string>热点客户端的流量将被强制走手机当前连接的 VPN。需要 VPN 处于全局代理模式（系统默认路由指向隧道）；分应用或分域名模式会自动跳过，热点仍按原方式上网。改完请重启一次个人热点。</string>
 			<key>key</key>
 			<string>shareVPN</string>
 			<key>label</key>
-			<string>热点走 VPN</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>default</key>
-			<false/>
-			<key>defaults</key>
-			<string>com.tmr.tethermereborn</string>
-			<key>footerText</key>
-			<string>备用方案：用 pf route-to 在内核转发路径上强制把热点流量导向 VPN。正常情况下不需要开——插件已经通过拦掉 misd 的 pf 规则让流量自然走 VPN。只有「热点能上网但仍走蜂窝」时才打开它。</string>
-			<key>key</key>
-			<string>pfFallback</string>
-			<key>label</key>
-			<string>内核转发兜底（pf）</string>
+			<string>共享 VPN（默认开启）</string>
 		</dict>
 		<dict>
 			<key>cell</key>

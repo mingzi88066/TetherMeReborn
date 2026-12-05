@@ -1,5 +1,0 @@
-#!/bin/sh
-# 卸载/升级前只停守护进程，同样后台化、不阻塞、不杀系统进程。
-set +e
-( launchctl bootout system/com.tmr.tethermereborn.daemon >/dev/null 2>&1 ) </dev/null >/dev/null 2>&1 &
-exit 0
