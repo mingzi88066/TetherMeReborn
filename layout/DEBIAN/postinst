@@ -1,14 +1,10 @@
 #!/bin/sh
-# Restart the processes that carry the tweak so the patch takes effect.
-killall -9 CommCenter 2>/dev/null
-killall -9 CommCenterClassic 2>/dev/null
-killall -9 misd 2>/dev/null
-killall -9 UserEventAgent 2>/dev/null
-killall -9 SpringBoard 2>/dev/null
+# 安装脚本必须绝对安全：不杀任何进程、不等待任何命令、任何情况都 exit 0。
+# 1.10.0 在这里重启了桌面进程，会让 dpkg 在安装途中被注销、状态卡死，已彻底移除。
+set +e
 
-# 兜底守护进程：不依赖注入，root 轮询热点状态并覆盖 misd 的 pf 规则。
-# 隐根环境里 /usr/bin 是 jbroot 重定向后的虚拟路径，launchd 直接按字面量
-# 找不到二进制，所以这里把真实路径写进 plist。
+# 隐根环境里 launchd 是系统进程，不认 jbroot 的虚拟路径，
+# 所以把真实路径写进 plist；这一步只做 sed，毫秒级。
 PLIST=/Library/LaunchDaemons/com.tmr.tethermereborn.daemon.plist
 BIN=/usr/bin/toggletether
 for d in /var/containers/Bundle/Application/.jbroot-*; do
@@ -17,16 +13,17 @@ for d in /var/containers/Bundle/Application/.jbroot-*; do
         break
     fi
 done
-
 if [ -f "$PLIST" ]; then
     sed -i "s#<string>/usr/bin/toggletether</string>#<string>$BIN</string>#" "$PLIST" 2>/dev/null
 fi
 
-launchctl bootout system/com.tmr.tethermereborn.daemon 2>/dev/null
-launchctl bootstrap system "$PLIST" 2>/dev/null
-launchctl enable system/com.tmr.tethermereborn.daemon 2>/dev/null
-launchctl kickstart -k system/com.tmr.tethermereborn.daemon 2>/dev/null
-
-echo "TetherMeReborn: daemon -> $BIN" >> /var/mobile/Media/TetherMeReborn-daemon.log 2>/dev/null
+# 启动守护进程放到后台，不等待返回。launchctl 在部分环境会阻塞，
+# 一旦阻塞 dpkg 就会超时中断，所以必须 & 掉。
+(
+    launchctl bootout system/com.tmr.tethermereborn.daemon >/dev/null 2>&1
+    launchctl bootstrap system "$PLIST" >/dev/null 2>&1
+    launchctl enable system/com.tmr.tethermereborn.daemon >/dev/null 2>&1
+    launchctl kickstart -k system/com.tmr.tethermereborn.daemon >/dev/null 2>&1
+) </dev/null >/dev/null 2>&1 &
 
 exit 0

@@ -1,7 +1,5 @@
 #!/bin/sh
-launchctl bootout system/com.tmr.tethermereborn.daemon 2>/dev/null
-killall -9 CommCenter 2>/dev/null
-killall -9 CommCenterClassic 2>/dev/null
-killall -9 misd 2>/dev/null
-killall -9 UserEventAgent 2>/dev/null
+# 卸载/升级前只停守护进程，同样后台化、不阻塞、不杀系统进程。
+set +e
+( launchctl bootout system/com.tmr.tethermereborn.daemon >/dev/null 2>&1 ) </dev/null >/dev/null 2>&1 &
 exit 0
