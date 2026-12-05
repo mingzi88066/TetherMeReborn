@@ -9,100 +9,103 @@
 		<key>label</key>
 		<string>TetherMe Reborn</string>
 	</dict>
-	<key>title</key>
-	<string>TetherMe Reborn</string>
 	<key>items</key>
 	<array>
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>个人热点</string>
 			<key>footerText</key>
 			<string>让 iOS 把当前运营商视为已开通共享：设置里会出现「个人热点」入口，共享流量走手机自己上网用的 APN，运营商侧看到的就是普通手机流量。</string>
+			<key>label</key>
+			<string>个人热点</string>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>启用</string>
+			<key>default</key>
+			<true/>
 			<key>defaults</key>
 			<string>com.tmr.tethermereborn</string>
 			<key>key</key>
 			<string>enabled</string>
-			<key>default</key>
-			<true/>
+			<key>label</key>
+			<string>启用</string>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>共享走手机 APN</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.tmr.tethermereborn</string>
 			<key>footerText</key>
 			<string>把运营商指定的共享专用 APN 改写为手机日常上网用的 APN。</string>
-			<key>defaults</key>
-			<string>com.tmr.tethermereborn</string>
 			<key>key</key>
 			<string>forcePhoneAPN</string>
-			<key>default</key>
-			<true/>
+			<key>label</key>
+			<string>共享走手机 APN</string>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>显示蓝色状态条</string>
-			<key>footerText</key>
-			<string>共享期间显示蓝色的「个人热点」状态条。</string>
-			<key>defaults</key>
-			<string>com.tmr.tethermereborn</string>
-			<key>key</key>
-			<string>blueBar</string>
 			<key>default</key>
 			<true/>
+			<key>defaults</key>
+			<string>com.tmr.tethermereborn</string>
+			<key>footerText</key>
+			<string>共享期间显示蓝色的「个人热点」状态条。</string>
+			<key>key</key>
+			<string>blueBar</string>
+			<key>label</key>
+			<string>显示蓝色状态条</string>
 		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>热点走 VPN</string>
 			<key>footerText</key>
 			<string>打开后，连接本机热点的设备会直接经手机当前使用的 VPN 上外网（手机先连 VPN，再开热点）。默认已打开：只有检测到 utun/ppp 隧道时才会改写，没有 VPN 时热点照常走蜂窝。改动后请把「个人热点」关一次再打开。</string>
+			<key>label</key>
+			<string>热点走 VPN</string>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>热点走 VPN</string>
+			<key>default</key>
+			<true/>
 			<key>defaults</key>
 			<string>com.tmr.tethermereborn</string>
 			<key>key</key>
 			<string>shareVPN</string>
+			<key>label</key>
+			<string>热点走 VPN</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
 			<key>default</key>
 			<true/>
+			<key>defaults</key>
+			<string>com.tmr.tethermereborn</string>
+			<key>footerText</key>
+			<string>netrb 不肯把上联换成隧道时，用 pf 在内核转发路径上把热点客户端的流量强制导向 VPN。默认开启；万一热点客户端上不了网，把它关掉即可立刻恢复。</string>
+			<key>key</key>
+			<string>pfFallback</string>
+			<key>label</key>
+			<string>内核转发兜底（pf）</string>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSLinkListCell</string>
-			<key>label</key>
-			<string>共享来源</string>
-			<key>defaults</key>
-			<string>com.tmr.tethermereborn</string>
-			<key>key</key>
-			<string>sourceInterface</string>
 			<key>default</key>
 			<string>vpn</string>
+			<key>defaults</key>
+			<string>com.tmr.tethermereborn</string>
 			<key>detail</key>
 			<string>PSListItemsController</string>
-			<key>validValues</key>
-			<array>
-				<string>vpn</string>
-				<string>pdp_ip0</string>
-				<string>en0</string>
-				<string>en1</string>
-				<string>en2</string>
-			</array>
+			<key>key</key>
+			<string>sourceInterface</string>
+			<key>label</key>
+			<string>共享来源</string>
 			<key>validTitles</key>
 			<array>
 				<string>VPN（自动检测）</string>
@@ -111,17 +114,23 @@
 				<string>USB 以太网</string>
 				<string>其他以太网</string>
 			</array>
+			<key>validValues</key>
+			<array>
+				<string>vpn</string>
+				<string>pdp_ip0</string>
+				<string>en0</string>
+				<string>en1</string>
+				<string>en2</string>
+			</array>
 		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>VPN 共享说明</string>
 			<key>footerText</key>
 			<string>顺序很重要：先连上 VPN，再开热点；换 VPN 或重连之后要把「个人热点」关一次再打开。自动检测不准时可以手动指定接口：toggletether source utun7，恢复自动：toggletether source vpn。排查用 toggletether diag，重点看 [插件日志] 里有没有「共享上联 → utunX」。</string>
+			<key>label</key>
+			<string>VPN 共享说明</string>
 		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -131,52 +140,53 @@
 		<dict>
 			<key>cell</key>
 			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>持续广播</string>
-			<key>footerText</key>
-			<string>没有设备连接时也让热点对附近设备可见，而不是由 iOS 自动隐藏。</string>
-			<key>defaults</key>
-			<string>com.tmr.tethermereborn</string>
-			<key>key</key>
-			<string>keepWiFi</string>
 			<key>default</key>
 			<false/>
+			<key>defaults</key>
+			<string>com.tmr.tethermereborn</string>
+			<key>footerText</key>
+			<string>没有设备连接时也让热点对附近设备可见，而不是由 iOS 自动隐藏。</string>
+			<key>key</key>
+			<string>keepWiFi</string>
+			<key>label</key>
+			<string>持续广播</string>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>仅通过 USB 共享</string>
-			<key>footerText</key>
-			<string>不通过 Wi-Fi 广播热点，USB 与蓝牙不受影响。</string>
-			<key>defaults</key>
-			<string>com.tmr.tethermereborn</string>
-			<key>key</key>
-			<string>noWiFi</string>
 			<key>default</key>
 			<false/>
+			<key>defaults</key>
+			<string>com.tmr.tethermereborn</string>
+			<key>footerText</key>
+			<string>不通过 Wi-Fi 广播热点，USB 与蓝牙不受影响。</string>
+			<key>key</key>
+			<string>noWiFi</string>
+			<key>label</key>
+			<string>仅通过 USB 共享</string>
 		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>诊断</string>
 			<key>footerText</key>
 			<string>开启后，本插件会把读到的每个运营商配置键写入系统日志。可用「控制台」App 查看，或执行：log stream --predicate 'eventMessage CONTAINS "TetherMeReborn"'</string>
+			<key>label</key>
+			<string>诊断</string>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>调试日志</string>
+			<key>default</key>
+			<false/>
 			<key>defaults</key>
 			<string>com.tmr.tethermereborn</string>
 			<key>key</key>
 			<string>debugLog</string>
-			<key>default</key>
-			<false/>
+			<key>label</key>
+			<string>调试日志</string>
 		</dict>
 	</array>
+	<key>title</key>
+	<string>TetherMe Reborn</string>
 </dict>
 </plist>

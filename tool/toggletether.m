@@ -239,6 +239,172 @@ static xpc_object_t buildInterfaceParam(NSString *ifname, NSString **usedOut) {
     return d;
 }
 
+/* emit 定义在诊断段，这里先声明一下，pf 的规则导出要用。 */
+static void emit(NSString *fmt, ...);
+
+/* ─────────────────────── pf 兜底 ───────────────────────
+ *
+ * netrb 只肯在它认定的「外部接口」上做 NAT。iOS 17 上那个接口基本锁死
+ * pdp_ip0，改 extName 也不一定被采纳。pf 的 route-to 在内核转发路径上
+ * 直接指定出口，绕开 netrb 的判断，是最后一道保险。
+ *
+ * anchor 用 com.apple.tmr：/etc/pf.conf 里有 nat-anchor "com.apple.[star]" 与
+ * anchor "com.apple.[star]"（[star] 是通配符），通配匹配，不用改 pf.conf 就能生效。
+ */
+#define TMR_PF_ANCHOR  @"com.apple.tmr"
+#define TMR_PF_RULE    @"/var/mobile/Library/Preferences/com.tmr.sharevpn.pf"
+
+static int runTool(NSString *path, NSArray<NSString *> *args) {
+    if (!path.length) return -1;
+    const char *argv[20];
+    int n = 0;
+    argv[n++] = path.UTF8String;
+    for (NSString *a in args) { if (n >= 18) break; argv[n++] = a.UTF8String; }
+    argv[n] = NULL;
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, argv[0], NULL, NULL, (char *const *)argv, environ);
+    if (rc != 0) return -1000 - rc;
+    int st = 0;
+    if (waitpid(pid, &st, 0) < 0) return -1;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -2;
+}
+
+static NSString *shareInterface(in_addr_t *outAddr, in_addr_t *outMask) {
+    struct ifaddrs *ifs = NULL, *i;
+    if (getifaddrs(&ifs) != 0) return nil;
+    NSString *found = nil;
+    for (i = ifs; i; i = i->ifa_next) {
+        if (!i->ifa_name || !i->ifa_addr || i->ifa_addr->sa_family != AF_INET) continue;
+        if (!(i->ifa_flags & IFF_UP)) continue;
+        in_addr_t a = ((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr;
+        if (((ntohl(a) & 0xFFFFFFF0u)) != 0xAC140A00u) continue;
+        if (outAddr) *outAddr = a;
+        if (outMask) {
+            in_addr_t m = 0;
+            if (i->ifa_netmask && i->ifa_netmask->sa_family == AF_INET)
+                m = ((struct sockaddr_in *)i->ifa_netmask)->sin_addr.s_addr;
+            *outMask = m ?: htonl(0xFFFFFFF0u);
+        }
+        found = [NSString stringWithUTF8String:i->ifa_name];
+        break;
+    }
+    freeifaddrs(ifs);
+    return found;
+}
+
+static NSString *ipStr(in_addr_t a) {
+    struct in_addr in = { a };
+    return [NSString stringWithUTF8String:inet_ntoa(in)];
+}
+
+static BOOL applyPFRules(NSString *tunnel, NSString **detail) {
+    if (!tunnel.length || !isTunnel(tunnel.UTF8String)) {
+        if (detail) *detail = @"没有可用隧道";
+        return NO;
+    }
+    in_addr_t ta = 0, tm = 0, tp = 0;
+    if (!interfaceIPv4(tunnel.UTF8String, &ta, &tm, &tp)) {
+        if (detail) *detail = [NSString stringWithFormat:@"%@ 没有 IPv4", tunnel];
+        return NO;
+    }
+    in_addr_t sa = 0, sm = 0;
+    NSString *share = shareInterface(&sa, &sm);
+    if (!share.length) {
+        if (detail) *detail = @"没找到热点内部接口（172.20.10.0/28）";
+        return NO;
+    }
+    int bits = 0;
+    for (uint32_t m = ntohl(sm); m & 0x80000000u; m <<= 1) bits++;
+    if (bits <= 0 || bits > 32) bits = 28;
+    NSString *pool = [NSString stringWithFormat:@"%@/%d", ipStr(sa & sm), bits];
+    NSString *tunIP = ipStr(ta);
+
+    NSMutableString *conf = [NSMutableString string];
+    [conf appendString:@"# TetherMe Reborn —— 热点客户端强制经隧道出网\n"];
+    [conf appendFormat:@"pass in quick on %@ inet from %@ to !%@ route-to (%@ %@) nat-to %@ keep state\n",
+     share, pool, pool, tunnel, tunIP, tunIP];
+    [conf appendFormat:@"pass out quick on %@ inet from %@ to any keep state\n", tunnel, tunIP];
+
+    NSError *err = nil;
+    if (![conf writeToFile:TMR_PF_RULE atomically:YES encoding:NSUTF8StringEncoding error:&err]) {
+        if (detail) *detail = [NSString stringWithFormat:@"写规则失败：%@", err.localizedDescription];
+        return NO;
+    }
+    if (access("/sbin/pfctl", X_OK) != 0) {
+        if (detail) *detail = @"/sbin/pfctl 不存在";
+        return NO;
+    }
+    runTool(@"/sbin/pfctl", @[ @"-e" ]);
+    int rc = runTool(@"/sbin/pfctl", @[ @"-a", TMR_PF_ANCHOR, @"-f", TMR_PF_RULE ]);
+    if (detail) {
+        *detail = [NSString stringWithFormat:@"%@ (%@) → %@ (%@)，pfctl 返回 %d",
+                   pool, share, tunnel, tunIP, rc];
+    }
+    return rc == 0;
+}
+
+static void clearPFRules(void) {
+    if (access("/sbin/pfctl", X_OK) != 0) return;
+    int rc = runTool(@"/sbin/pfctl", @[ @"-a", TMR_PF_ANCHOR, @"-F", @"all" ]);
+    printf("已清理 pf 兜底规则（pfctl 返回 %d）\n", rc);
+}
+
+static void dumpPFRules(void) {
+    if (access("/sbin/pfctl", X_OK) != 0) { emit(@"  (/sbin/pfctl 不存在)\n"); return; }
+    emit(@"  --- 我们加的 anchor ---\n");
+    NSString *out = @"/tmp/.tmr_pf_dump";
+    runTool(@"/bin/sh", @[ @"-c",
+        [NSString stringWithFormat:@"/sbin/pfctl -a %@ -sr > %@ 2>&1; /sbin/pfctl -a %@ -sn >> %@ 2>&1",
+         TMR_PF_ANCHOR, out, TMR_PF_ANCHOR, out] ]);
+    NSString *txt = [NSString stringWithContentsOfFile:out encoding:NSUTF8StringEncoding error:NULL];
+    if (txt.length) {
+        for (NSString *l in [txt componentsSeparatedByString:@"\n"]) {
+            if (l.length) emit(@"  %@\n", l);
+        }
+    } else {
+        emit(@"  (空：要么没加载，要么沙盒终端不让读)\n");
+    }
+    emit(@"  --- netrb 自己的 anchor ---\n");
+    runTool(@"/bin/sh", @[ @"-c",
+        [NSString stringWithFormat:@"/sbin/pfctl -a com.apple.internet-sharing -sr > %@ 2>&1; "
+                                   @"/sbin/pfctl -a com.apple.internet-sharing -sn >> %@ 2>&1", out, out] ]);
+    txt = [NSString stringWithContentsOfFile:out encoding:NSUTF8StringEncoding error:NULL];
+    if (txt.length) {
+        for (NSString *l in [txt componentsSeparatedByString:@"\n"]) {
+            if (l.length) emit(@"  %@\n", l);
+        }
+    } else {
+        emit(@"  (空)\n");
+    }
+}
+
+static int handlePFCommand(int argc, char **argv) {
+    if (argc >= 3 && strcmp(argv[2], "off") == 0) {
+        clearPFRules();
+        return 0;
+    }
+    if (argc >= 3 && strcmp(argv[2], "show") == 0) {
+        dumpPFRules();
+        return 0;
+    }
+    NSString *tun = (argc >= 3 && argv[2][0] != '-')
+        ? [NSString stringWithUTF8String:argv[2]]
+        : pickVPNInterface();
+    if (!tun.length) {
+        fprintf(stderr, "toggletether pf: 没找到隧道，先连上 VPN 再试\n");
+        return 1;
+    }
+    NSString *detail = nil;
+    BOOL ok = applyPFRules(tun, &detail);
+    printf("%s %s\n", ok ? "已加载 pf 兜底：" : "pf 兜底失败：", detail.UTF8String ?: "");
+    if (!ok) {
+        fprintf(stderr,
+                "  热点可能仍走蜂窝。若这是沙盒终端，pfctl 会被拒——"
+                "插件在系统进程里执行同样的事，装完重启用户空间即可。\n");
+    }
+    return ok ? 0 : 1;
+}
+
 /* ─────────────────────── 诊断 ─────────────────────── */
 
 /* 这台机器上 popen/fork 被挡、/var/mobile/Library/Logs 对 mobile 不可写，
@@ -515,6 +681,9 @@ static void handleDiag(void) {
 
     emit(@"\n[netrb 实际外部接口]\n  %@\n", netrbExtName() ?: @"(读不到：沙盒终端没有 netrb 权限，插件日志里另有记录)");
 
+    emit(@"\n[pf 兜底规则]\n");
+    dumpPFRules();
+
     emitLogTail();
 
     emit(@"\n=== 自检结束 ===\n");
@@ -584,6 +753,9 @@ int main(int argc, char **argv) {
         if (argc >= 2 && strcmp(argv[1], "fix") == 0) {
             return handleFix();
         }
+        if (argc >= 2 && strcmp(argv[1], "pf") == 0) {
+            return handlePFCommand(argc, argv);
+        }
         if (argc >= 2 && strcmp(argv[1], "diag") == 0) {
             handleDiag();
             return 0;
@@ -630,7 +802,7 @@ int main(int argc, char **argv) {
             if (destroy) destroy(client);
             return current == MIS_ON ? 0 : 1;
         } else {
-            fprintf(stderr, "用法: toggletether [fix|on|off|restart [接口]|status|toggle|diag|source <ifname|vpn|default>]\n");
+            fprintf(stderr, "用法: toggletether [fix|on|off|restart [接口]|status|toggle|diag|source <ifname|vpn|default>|pf [接口|off|show]]\n");
             if (destroy) destroy(client);
             return 64;
         }

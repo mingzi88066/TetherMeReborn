@@ -16,6 +16,9 @@
 #import <fcntl.h>
 #import <unistd.h>
 #import <sys/stat.h>
+#import <sys/wait.h>
+#import <spawn.h>
+extern char **environ;
 /* 这个 SDK 没带 xpc 头文件，用到的不多，按 ABI 直接声明。 */
 typedef void *xpc_object_t;
 extern xpc_object_t xpc_dictionary_create(const void *keys, const void *values, size_t count);
@@ -661,19 +664,182 @@ static void TMRLogExtName(void *client) {
            ok && cur[0] ? cur : "(空)", ok ? "true" : "false");
 }
 
+/* ──────────────  pf 兜底：不依赖 netrb 改出口  ──────────────
+ *
+ * netrb 是否肯把上联换成隧道，各版本行为不一；iOS 17 上它自己那份
+ * `nat on pdp_ip0` 还留在 anchor 里，客户端流量哪怕进了隧道也会被它
+ * 抢先做 NAT。pf 的 route-to 是在内核转发路径上直接指定出口，netrb
+ * 拦不住，所以作为兜底放在这里。
+ *
+ * anchor 用 com.apple.tmr：iOS 的 /etc/pf.conf 里有
+ *     nat-anchor "com.apple.[star]"
+ *     anchor     "com.apple.[star]"
+ * （[star] 是通配符）通配匹配，所以不用动 pf.conf，`pfctl -a com.apple.tmr -f`
+ * 就能被求值。出问题 `pfctl -a com.apple.tmr -F all` 一条命令清干净，不留残局。
+ */
+
+static NSString *TMRIpString(in_addr_t a) {
+    struct in_addr in = { a };
+    char b[INET_ADDRSTRLEN] = "";
+    inet_ntop(AF_INET, &in, b, sizeof(b));
+    return b[0] ? @(b) : nil;
+}
+
+/* 个人热点的内部接口（客户端那一侧）。iOS 默认是 bridge100 + 172.20.10.0/28，
+ * 但 netrb 允许改池，所以按「地址落在 172.20.10.0/28」和「bridge 前缀」一起认。 */
+static NSString *TMRFindShareInterface(in_addr_t *outAddr, in_addr_t *outMask) {
+    struct ifaddrs *ifs = NULL, *i;
+    if (getifaddrs(&ifs) != 0) return nil;
+    NSString *found = nil;
+    for (i = ifs; i; i = i->ifa_next) {
+        if (!i->ifa_name || !i->ifa_addr || i->ifa_addr->sa_family != AF_INET) continue;
+        if (!(i->ifa_flags & IFF_UP)) continue;
+        in_addr_t a = ((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr;
+        uint32_t h = ntohl(a);
+        BOOL inPool = ((h & 0xFFFFFFF0u) == 0xAC140A00u);   /* 172.20.10.0/28 */
+        if (!inPool) continue;
+        if (outAddr) *outAddr = a;
+        if (outMask) {
+            in_addr_t m = 0;
+            if (i->ifa_netmask && i->ifa_netmask->sa_family == AF_INET)
+                m = ((struct sockaddr_in *)i->ifa_netmask)->sin_addr.s_addr;
+            *outMask = m ?: htonl(0xFFFFFFF0u);
+        }
+        found = [NSString stringWithUTF8String:i->ifa_name];
+        break;
+    }
+    freeifaddrs(ifs);
+    return found;
+}
+
+static int TMRRunTool(NSString *path, NSArray<NSString *> *args) {
+    if (!path.length) return -1;
+    const char *argv[20];
+    int n = 0;
+    argv[n++] = path.UTF8String;
+    for (NSString *a in args) {
+        if (n >= 18) break;
+        argv[n++] = a.UTF8String;
+    }
+    argv[n] = NULL;
+
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, argv[0], NULL, NULL, (char *const *)argv, environ);
+    if (rc != 0) return -1000 - rc;
+    int st = 0;
+    if (waitpid(pid, &st, 0) < 0) return -1;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -2;
+}
+
+#define TMR_PF_ANCHOR  @"com.apple.tmr"
+#define TMR_PF_RULE    @"/var/mobile/Library/Preferences/com.tmr.sharevpn.pf"
+
+/* 把「热点客户端 → 隧道」写成 pf 规则并加载。tunnel 为 nil 时只清理。 */
+static BOOL TMRApplyPFRules(NSString *tunnel) {
+    if (!tunnel.length || !TMRIsTunnel(tunnel.UTF8String)) return NO;
+
+    in_addr_t ta = 0, tm = 0, tp = 0;
+    if (!TMRInterfaceIPv4(tunnel.UTF8String, &ta, &tm, &tp)) {
+        TMRLOG(@"pf 兜底跳过：%@ 没有 IPv4，route-to 需要一个对端地址", tunnel);
+        return NO;
+    }
+    NSString *tunIP = TMRIpString(ta);
+
+    in_addr_t sa = 0, sm = 0;
+    NSString *share = TMRFindShareInterface(&sa, &sm);
+    if (!share.length) {
+        TMRLOG(@"pf 兜底跳过：没找到热点内部接口（172.20.10.0/28）");
+        return NO;
+    }
+    uint32_t hm = ntohl(sm);
+    int bits = 0;
+    for (uint32_t m = hm; m & 0x80000000u; m <<= 1) bits++;
+    if (bits <= 0 || bits > 32) bits = 28;
+    NSString *pool = [NSString stringWithFormat:@"%@/%d", TMRIpString(sa & sm), bits];
+
+    NSMutableString *conf = [NSMutableString string];
+    [conf appendString:@"# TetherMe Reborn —— 热点客户端强制经隧道出网\n"];
+    [conf appendFormat:@"# 生成时间 %@，隧道 %@（%@）\n", [NSDate date], tunnel, tunIP];
+    /* 出方向：把池里的包改源地址后塞进隧道。route-to 指定对端，nat-to 做源 NAT，
+     * 两者一起才能让隧道那头的进程看到「合法」的源地址（198.18.0.1）。 */
+    [conf appendFormat:@"pass in quick on %@ inet from %@ to !%@ route-to (%@ %@) nat-to %@ keep state\n",
+                       share, pool, pool, tunnel, tunIP, tunIP];
+    [conf appendFormat:@"pass out quick on %@ inet from %@ to any keep state\n", tunnel, tunIP];
+    [conf appendString:@"# 其余流量一律不碰，交给 netrb 自己的规则\n"];
+
+    NSError *err = nil;
+    if (![conf writeToFile:TMR_PF_RULE atomically:YES encoding:NSUTF8StringEncoding error:&err]) {
+        TMRLOG(@"pf 规则写入失败：%@", err.localizedDescription ?: @"未知");
+        return NO;
+    }
+
+    if (access("/sbin/pfctl", X_OK) != 0) {
+        TMRLOG(@"pf 兜底跳过：/sbin/pfctl 不存在");
+        return NO;
+    }
+    TMRRunTool(@"/sbin/pfctl", @[ @"-e" ]);   /* 已经启用时返回非 0，忽略 */
+
+    int rc = TMRRunTool(@"/sbin/pfctl", @[ @"-a", TMR_PF_ANCHOR, @"-f", TMR_PF_RULE ]);
+    if (rc != 0) {
+        TMRLOG(@"pf 规则加载失败（pfctl 返回 %d），热点仍走原上联", rc);
+        return NO;
+    }
+    TMRLOG(@"pf 兜底已生效：%@ (%@) → %@ (%@)，客户端流量现在强制走隧道",
+           pool, share, tunnel, tunIP);
+    return YES;
+}
+
+static void TMRClearPFRules(void) {
+    if (access("/sbin/pfctl", X_OK) != 0) return;
+    int rc = TMRRunTool(@"/sbin/pfctl", @[ @"-a", TMR_PF_ANCHOR, @"-F", @"all" ]);
+    TMRLOG(@"pf 兜底规则已清理（返回 %d）", rc);
+}
+
 /* 一个 netrb client 只能 start 一次（服务端会记 "client already started a
  * service"），所以「先关热点状态、事后拿同一个 client 重指」这条路走不通。
  * 真正的机会只有一处：系统自己调 StartService 的那一瞬——见 tmr_startService。 */
 static void TMRRepointUpstream(void *client) {
     (void)client;
-    TMRLOG(@"热点已开，等系统调 StartService 时再换（事后重指会被 netrb 拒绝）");
+    if (!TMRShareVPNEnabled()) return;
+    if (!TMRBoolPref(CFSTR("pfFallback"), YES)) {
+        TMRLOG(@"pf 兜底已在设置里关闭，只依赖 netrb 的 extName");
+        return;
+    }
+
+    /* SetGlobalServiceState 和 StartService 可能连着来，别叠一堆定时器 */
+    static CFAbsoluteTime lastArmed;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - lastArmed < 2.0) return;
+    lastArmed = now;
+
+    /* netrb 建 bridge100、起 DHCP、下发 pf 规则要一两秒，等它落地再上兜底，
+     * 否则会被 netrb 后续的规则刷新覆盖。延迟里重新解析一次接口，避免
+     * 这期间 VPN 重连换了 utun 编号。 */
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        @autoreleasepool {
+            NSString *want = TMRResolveSource();
+            if (!want.length) {
+                TMRLOG(@"pf 兜底：此刻没有可用隧道，跳过（热点按原上联运行）");
+                return;
+            }
+            TMRApplyPFRules(want);
+        }
+    });
 }
 
 static bool tmr_setGlobalServiceState(void *client, int state) {
     TMRLOG(@"SetGlobalServiceState：state=%d", state);
     bool r = tmr_origNETRBSetState ? tmr_origNETRBSetState(client, state) : false;
     TMRLOG(@"SetGlobalServiceState 返回 %s", r ? "true" : "false");
-    if (state == 1023 && TMRShareVPNEnabled()) TMRRepointUpstream(client);
+    if (state == 1023 && TMRShareVPNEnabled()) {
+        TMRRepointUpstream(client);
+    } else if (state == 1022) {
+        /* 关热点就把兜底规则撤掉，避免残留规则影响下次或影响其它共享方式 */
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            @autoreleasepool { TMRClearPFRules(); }
+        });
+    }
     return r;
 }
 
@@ -711,6 +877,10 @@ static bool tmr_startService(void *client, char *extName, int opMode, int bridge
         TMRLOG(@"隧道被拒，回退原上联 %@ → %s", cur, back ? "true" : "false");
     }
     if (p2) xpc_release(p2);
+
+    /* 不管 netrb 收没收，pf 兜底都排上：它是在内核转发路径上改出口，
+     * 不依赖 netrb 的任何判断，netrb 拒了也照样能走隧道。 */
+    TMRRepointUpstream(client);
     return r;
 }
 

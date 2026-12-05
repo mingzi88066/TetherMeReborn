@@ -6,6 +6,36 @@ TetherMe（`net.tetherme.tetherme8` 2.1.1，作者 Sam Bingner）的现代重实
 >
 > 原版逐条反汇编记录见 **[docs/reverse-2.1.1.md](docs/reverse-2.1.1.md)**（`toggleTether` 六个函数的完整还原、注入范围、上联字典的六个键、设置面板的 `MISManager` / `_shareFrom`）。
 
+## 1.8.0：不再指望 netrb，改用内核转发（pf route-to）
+
+1.7.0 只把 `extName` 换成隧道，`interfaceParam` 原样透传——这条路要成立，前提是 netrb 认这件事并且愿意把它的 `nat on pdp_ip0` 让出来。实测不成立：热点照旧从蜂窝出去。
+
+所以 1.8.0 加了一层**不依赖 netrb 判断**的兜底：
+
+```
+pass in quick on bridge100 inet from 172.20.10.0/28 to !172.20.10.0/28 \
+    route-to (utun7 198.18.0.1) nat-to 198.18.0.1 keep state
+```
+
+`route-to` 在**内核转发路径**上直接把出口钉到隧道，`nat-to` 同时把源地址换成隧道本端；netrb 之后怎么刷新它自己的 anchor 都盖不掉这条规则。anchor 用 `com.apple.tmr`——iOS 的 `/etc/pf.conf` 里有 `nat-anchor "com.apple.*"` / `anchor "com.apple.*"`，通配匹配，不用改 `pf.conf` 就能被求值。
+
+- 热点打开后延迟 3 秒（等 netrb 建完 bridge100 和 DHCP）再加载规则，延迟里重新解析一次隧道，避免这期间 VPN 重连换了 `utunN`；
+- 关热点（1022）自动 `pfctl -a com.apple.tmr -F all` 清掉，不留残局；
+- 内网池不写死，从 `172.20.10.0/28` 的接口现算；
+- 设置面板新增「内核转发兜底（pf）」开关（默认开）。**万一热点客户端上不了网，把它关掉可以立刻恢复原状**——这条规则的唯一代价是：隧道不通时会连带热点也不通。
+
+命令行：
+
+```bash
+toggletether pf            # 立刻按当前隧道加载兜底规则
+toggletether pf show       # 看我们的 anchor 和 netrb 的 anchor 各有哪些规则
+toggletether pf off        # 清掉
+```
+
+`diag` 里也新增了 `[pf 兜底规则]` 段，直接把两边 anchor 的实际内容打出来，不用再猜。
+
+---
+
 ## 1.7.0：找到 StartService 一直失败的原因了
 
 对着 iOS 17.6.1 的 Netrb 反编译（[docs/netrb-ios17.md](docs/netrb-ios17.md)）逐条核对参数校验，1.5/1.6 的 `StartService` 从来就不可能成功：
