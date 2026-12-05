@@ -83,11 +83,11 @@
 			<key>cell</key>
 			<string>PSSwitchCell</string>
 			<key>default</key>
-			<true/>
+			<false/>
 			<key>defaults</key>
 			<string>com.tmr.tethermereborn</string>
 			<key>footerText</key>
-			<string>netrb 不肯把上联换成隧道时，用 pf 在内核转发路径上把热点客户端的流量强制导向 VPN。默认开启；万一热点客户端上不了网，把它关掉即可立刻恢复。</string>
+			<string>备用方案：用 pf route-to 在内核转发路径上强制把热点流量导向 VPN。正常情况下不需要开——插件已经通过拦掉 misd 的 pf 规则让流量自然走 VPN。只有「热点能上网但仍走蜂窝」时才打开它。</string>
 			<key>key</key>
 			<string>pfFallback</string>
 			<key>label</key>

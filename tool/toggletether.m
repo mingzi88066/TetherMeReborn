@@ -370,11 +370,18 @@ static void dumpPFRules(void) {
                                    @"/sbin/pfctl -a com.apple.internet-sharing -sn >> %@ 2>&1", out, out] ]);
     txt = [NSString stringWithContentsOfFile:out encoding:NSUTF8StringEncoding error:NULL];
     if (txt.length) {
+        BOOL hasPdpNat = [txt containsString:@"pdp_ip0"];
         for (NSString *l in [txt componentsSeparatedByString:@"\n"]) {
             if (l.length) emit(@"  %@\n", l);
         }
+        if (hasPdpNat) {
+            emit(@"  >>> 这里还有 nat on pdp_ip0：misd 的规则没被拦住，热点仍走蜂窝。\n");
+            emit(@"      确认 misd 进程里有插件（重启用户空间），或看日志有没有「已接管 misd 的 pf 配置」。\n");
+        } else if (txt.length < 5) {
+            emit(@"  >>> 空：misd 的规则已被拦掉（1.9.0 的正常状态）。\n");
+        }
     } else {
-        emit(@"  (空)\n");
+        emit(@"  (空：要么被拦掉了，要么沙盒终端不让读)\n");
     }
 }
 

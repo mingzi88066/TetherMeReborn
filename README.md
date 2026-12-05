@@ -6,7 +6,36 @@ TetherMe（`net.tetherme.tetherme8` 2.1.1，作者 Sam Bingner）的现代重实
 >
 > 原版逐条反汇编记录见 **[docs/reverse-2.1.1.md](docs/reverse-2.1.1.md)**（`toggleTether` 六个函数的完整还原、注入范围、上联字典的六个键、设置面板的 `MISManager` / `_shareFrom`）。
 
-## 1.8.0：不再指望 netrb，改用内核转发（pf route-to）
+## 1.9.0：找到真正的堵点了——`rtable 2`
+
+前面 1.2～1.8 全都没用，因为漏了一个东西。misd 每次开热点，都会用 PacketFilter.framework 的事务接口往 `com.apple.internet-sharing/base_v4` 装一组规则，其中两条是：
+
+```
+nat on pdp_ip0 inet from 172.20.10.0/28 to any -> (pdp_ip0:0)
+pass on bridge100 all flags any keep state rtable 2
+```
+
+第二条就是死结：**它把热点客户端的流量锁进路由表 2**。VPN 的默认路由写在主表（rtable 0），所以不管把 `extName` 换成 `utunN`，还是另加 `nat on utunN`、`route-to`，包都不会进隧道——它根本不在那张表里查路由。
+
+1.9.0 的做法：**把 misd 的 pf 事务整个拦掉**。
+
+```c
+extern int64_t PFUserBeginRules(int64_t);
+extern int64_t PFUserCommitRules(int64_t, int64_t, int64_t, int64_t);
+extern int64_t PFUserAddRule(int64_t, int64_t, xpc_object_t);
+```
+
+三个函数都返回 1（成功），不转发给原函数。misd 以为规则装好了，内核里其实一条都没有。anchor 空掉之后，客户端流量回落到主路由表——VPN 全代理时主表默认路由就是 `utunN`，包自然进隧道，回程也按 bridge100 直连网段回来。**不需要改 extName，也不需要自己加 NAT**。
+
+只在「主路由表默认路由确实落在隧道上」时才拦。VPN 若是分应用/分域名模式（默认路由还是 `pdp_ip0`），拦了会既没 NAT 也不进隧道，热点直接断——这种情况一律放行，让蜂窝 NAT 照常工作。
+
+1.9.0 同时把 `extName` 改写关掉了（`netrbRewrite=false`），避免 netrb 内部状态和实际转发路径打架；1.8.0 的 pf `route-to` 兜底降级为手动开关（`pfFallback=false`）。
+
+> 思路来自 **[AnAgTeam/VPNShare](https://github.com/AnAgTeam/VPNShare/)**（MIT），作者在 RootHide 上验证过同样的问题。这边按其 hook 点重写并接进 TetherMe Reborn 的开关/诊断体系。
+
+---
+
+## 1.8.0：pf route-to（已降级为备用）
 
 1.7.0 只把 `extName` 换成隧道，`interfaceParam` 原样透传——这条路要成立，前提是 netrb 认这件事并且愿意把它的 `nat on pdp_ip0` 让出来。实测不成立：热点照旧从蜂窝出去。
 

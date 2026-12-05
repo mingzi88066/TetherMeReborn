@@ -801,7 +801,7 @@ static void TMRClearPFRules(void) {
 static void TMRRepointUpstream(void *client) {
     (void)client;
     if (!TMRShareVPNEnabled()) return;
-    if (!TMRBoolPref(CFSTR("pfFallback"), YES)) {
+    if (!TMRBoolPref(CFSTR("pfFallback"), NO)) {
         TMRLOG(@"pf 兜底已在设置里关闭，只依赖 netrb 的 extName");
         return;
     }
@@ -852,6 +852,13 @@ static bool tmr_startService(void *client, char *extName, int opMode, int bridge
 
     if (!tmr_origNETRBStartService) return false;
     if (!extName || !TMRShareVPNEnabled()) {
+        return tmr_origNETRBStartService(client, extName, opMode, bridgeType, param);
+    }
+
+    /* 1.9.0 起默认不改 extName：真正起作用的是拦掉 misd 的 pf 规则，
+     * 让客户端流量回落到主路由表。改 extName 反而可能让 netrb 的内部
+     * 状态和实际转发路径不一致。需要时可在偏好里把 netrbRewrite 打开。 */
+    if (!TMRBoolPref(CFSTR("netrbRewrite"), NO)) {
         return tmr_origNETRBStartService(client, extName, opMode, bridgeType, param);
     }
 
@@ -909,6 +916,106 @@ static void TMRInstallNETRBHooks(void) {
     if (!getExt && h) getExt = dlsym(h, "_NETRBClientGetExtName");
     tmr_origNETRBGetExtName = (TMRNETRBGetExtName_t)getExt;
     TMRLOG(@"GetExtName %@", getExt ? @"可用（会打印实际生效的上联）" : @"不可用");
+}
+
+/* ──────────────  拦掉 misd 的 pf 规则（这是真正的关窍）  ──────────────
+ *
+ * misd 每次开热点，都会通过 PacketFilter.framework 的事务接口往
+ * com.apple.internet-sharing/base_v4 这个 anchor 装一组规则。其中两条
+ * 直接把热点客户端钉死在蜂窝上：
+ *
+ *   nat on pdp_ip0 inet from 172.20.10.0/28 to any -> (pdp_ip0:0)
+ *   pass on bridge100 all flags any keep state rtable 2
+ *
+ * 第二条最致命：它把客户端流量锁进**路由表 2**。VPN 的默认路由写在主表，
+ * 所以不管把 extName 改成 utun、还是另加 nat on utun，包都不会进隧道——
+ * 这也解释了 1.2~1.8 为什么全部无效。
+ *
+ * 做法：把这三个事务函数整个拦掉，misd 以为写成功了，内核里其实一条都没装。
+ * anchor 空掉之后，客户端流量回落到主路由表；VPN 全代理时主表的默认路由
+ * 就是 utun，于是热点流量自然进隧道。
+ *
+ * 只在「确实有可用隧道」时拦。没有隧道就原样放行，否则热点会完全不通
+ * （没有 NAT、也没有 pass 规则）。
+ *
+ * 思路来源：AnAgTeam/VPNShare（MIT），在 RootHide 上验证过。
+ */
+
+typedef int64_t (*TMRPFBegin_t)(int64_t);
+typedef int64_t (*TMRPFCommit_t)(int64_t, int64_t, int64_t, int64_t);
+typedef int64_t (*TMRPFAddRule_t)(int64_t, int64_t, xpc_object_t);
+
+static TMRPFBegin_t tmr_origPFBegin;
+static TMRPFCommit_t tmr_origPFCommit;
+static TMRPFAddRule_t tmr_origPFAddRule;
+static BOOL tmr_pfHooked;
+
+static BOOL TMRShouldBlockPF(void) {
+    if (!TMRShareVPNEnabled()) return NO;
+
+    /* 只有「主路由表的默认路由确实落在隧道上」才拦。此时客户端流量回落到
+     * 主表就会进隧道，拦了才是净收益；若 VPN 是分应用/分域名模式（默认路由
+     * 还是 pdp_ip0），拦了会既没 NAT 也不进隧道，热点直接断——那种情况必须
+     * 放行，让蜂窝 NAT 照常工作。 */
+    NSString *def = TMRDefaultRouteInterface();
+    if (def.length) return TMRIsTunnel(def.UTF8String);
+
+    /* 读不到路由表时保守一点：只在能确认隧道有 IPv4 的情况下才拦 */
+    NSString *tun = TMRPickVPNInterface();
+    return tun.length > 0;
+}
+
+static int64_t tmr_PFUserBeginRules(int64_t a1) {
+    if (!TMRShouldBlockPF()) {
+        return tmr_origPFBegin ? tmr_origPFBegin(a1) : 0;
+    }
+    TMRLOG(@"拦截 misd 的 pf 事务开始（热点流量将回落到主路由表）");
+    return 1;
+}
+
+static int64_t tmr_PFUserAddRule(int64_t a1, int64_t a2, xpc_object_t rule) {
+    if (!TMRShouldBlockPF()) {
+        return tmr_origPFAddRule ? tmr_origPFAddRule(a1, a2, rule) : 0;
+    }
+    /* 只在调试开关打开时打印，规则描述很长 */
+    if (TMRDebugEnabled()) {
+        char *d = rule ? xpc_copy_description(rule) : NULL;
+        if (d) { TMRLOG(@"  丢弃规则：%s", d); free(d); }
+    }
+    return 1;
+}
+
+static int64_t tmr_PFUserCommitRules(int64_t a1, int64_t a2, int64_t a3, int64_t a4) {
+    if (!TMRShouldBlockPF()) {
+        return tmr_origPFCommit ? tmr_origPFCommit(a1, a2, a3, a4) : 0;
+    }
+    TMRLOG(@"拦截 misd 的 pf 事务提交：内核里不会出现 nat on pdp_ip0 / rtable 2");
+    return 1;
+}
+
+static void TMRInstallPacketFilterHooks(void) {
+    if (tmr_pfHooked) return;
+    void *h = dlopen("/System/Library/PrivateFrameworks/PacketFilter.framework/PacketFilter",
+                     RTLD_LAZY);
+    void *b = dlsym(RTLD_DEFAULT, "PFUserBeginRules");
+    void *c = dlsym(RTLD_DEFAULT, "PFUserCommitRules");
+    void *a = dlsym(RTLD_DEFAULT, "PFUserAddRule");
+    if (!b && h) b = dlsym(h, "PFUserBeginRules");
+    if (!c && h) c = dlsym(h, "PFUserCommitRules");
+    if (!a && h) a = dlsym(h, "PFUserAddRule");
+
+    if (!b || !c || !a) {
+        TMRLOG(@"本进程里没有 PacketFilter 事务接口（b=%p c=%p a=%p）", b, c, a);
+        return;
+    }
+    tmr_pfHooked = YES;
+    TMRHookSymbolRaw(b, (void *)tmr_PFUserBeginRules, (void **)&tmr_origPFBegin,
+                     "PFUserBeginRules");
+    TMRHookSymbolRaw(c, (void *)tmr_PFUserCommitRules, (void **)&tmr_origPFCommit,
+                     "PFUserCommitRules");
+    TMRHookSymbolRaw(a, (void *)tmr_PFUserAddRule, (void **)&tmr_origPFAddRule,
+                     "PFUserAddRule");
+    TMRLOG(@"已接管 misd 的 pf 配置：开热点时不会再装 nat on pdp_ip0 / rtable 2");
 }
 
 /* ──────────────  SpringBoard:  status-bar ("blue bar")  ────────────── */
@@ -999,6 +1106,8 @@ static void TMRImageAdded(const struct mach_header *mh, intptr_t slide) {
         } else if (!tmr_netrbHooked && strstr(name, "Netrb")) {
             tmr_netrbHooked = YES;
             TMRInstallNETRBHooks();
+        } else if (!tmr_pfHooked && strstr(name, "PacketFilter")) {
+            if ([TMRProcessName() isEqualToString:@"misd"]) TMRInstallPacketFilterHooks();
         }
     }
 }
@@ -1016,6 +1125,15 @@ __attribute__((constructor)) static void TMRInit(void) {
         if ([proc isEqualToString:@"SpringBoard"] && !tmr_springboardHooked) {
             tmr_springboardHooked = YES;
             TMRInstallSpringBoardHooks();
+        }
+
+        if ([proc isEqualToString:@"misd"]) {
+            /* PacketFilter 可能比我们还晚加载，先立刻试一次，再等 1.5 秒补一次 */
+            TMRInstallPacketFilterHooks();
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                           dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                @autoreleasepool { TMRInstallPacketFilterHooks(); }
+            });
         }
     }
 }
