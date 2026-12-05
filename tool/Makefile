@@ -5,7 +5,7 @@ include $(THEOS)/makefiles/common.mk
 
 TOOL_NAME = toggletether
 toggletether_FILES = toggletether.m
-toggletether_LDFLAGS = -Wl,-undefined,dynamic_lookup
+toggletether_LDFLAGS = -Wl,-undefined,dynamic_lookup -L/opt/theos-rh/lib
 toggletether_FRAMEWORKS = Foundation CoreFoundation SystemConfiguration
 toggletether_INSTALL_PATH = /usr/bin
 

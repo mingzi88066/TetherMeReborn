@@ -7,7 +7,7 @@ TWEAK_NAME = TetherMeReborn
 TetherMeReborn_FILES = Tweak.mm
 TetherMeReborn_USE_MODULES = 0
 TetherMeReborn_CFLAGS = -fobjc-arc -Wno-unused-function
-TetherMeReborn_LDFLAGS = -Wl,-undefined,dynamic_lookup
+TetherMeReborn_LDFLAGS = -Wl,-undefined,dynamic_lookup -L/opt/theos-rh/lib
 TetherMeReborn_FRAMEWORKS = Foundation CoreFoundation UIKit
 
 SUBPROJECTS += tool
