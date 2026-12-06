@@ -1093,6 +1093,9 @@ __attribute__((constructor)) static void TMRInit(void) {
         TMRLOG(@"已注入 %@（uid=%d, pid=%d），shareVPN=%d", proc, (int)geteuid(), (int)getpid(),
                TMRShareVPNEnabled() ? 1 : 0);
 
+        /* 1.12.x 教训：constructor 太早跑，系统日志/文件系统都未必可用，而且
+         * 这里一旦崩溃（如 Settings）就是注入即死。初始化统一压到首个
+         * runloop tick，等主程序起来再挂钩子。 */
         _dyld_register_func_for_add_image(TMRImageAdded);
 
         TMRImageAdded(NULL, 0);
