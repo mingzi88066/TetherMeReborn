@@ -30,13 +30,8 @@
 #import <net/if_dl.h>
 #import <netinet/in.h>
 #import <arpa/inet.h>
-/* 这个 SDK 没带 xpc 头文件，用到的不多，按 ABI 直接声明。 */
-typedef void *xpc_object_t;
-extern xpc_object_t xpc_dictionary_create(const void *keys, const void *values, size_t count);
-extern void xpc_dictionary_set_string(xpc_object_t dict, const char *key, const char *value);
-extern char *xpc_copy_description(xpc_object_t object);
-extern void xpc_release(xpc_object_t object);
-extern void xpc_retain(xpc_object_t object);
+#import <xpc/xpc.h>
+#import <sys/sysctl.h>
 
 extern char **environ;
 
@@ -650,8 +645,7 @@ struct tmr_rt_msghdr {
     struct tmr_rt_metrics rtm_rmx;
 };
 
-extern int sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp,
-                  void *newp, size_t newlen);
+/* sysctl 已由 <sys/sysctl.h> 声明（见上方 import）。 */
 
 static NSString *defaultRouteInterface(void) {
     int mib[6] = { TMR_CTL_NET, TMR_PF_ROUTE, 0, 0, TMR_NET_RT_DUMP, 0 };

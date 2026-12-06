@@ -18,16 +18,9 @@
 #import <sys/stat.h>
 #import <sys/wait.h>
 #import <spawn.h>
-extern char **environ;
-/* 这个 SDK 没带 xpc 头文件，用到的不多，按 ABI 直接声明。 */
-typedef void *xpc_object_t;
-extern xpc_object_t xpc_dictionary_create(const void *keys, const void *values, size_t count);
-extern xpc_object_t xpc_dictionary_create_copy(xpc_object_t dict);
-extern void xpc_dictionary_set_string(xpc_object_t dict, const char *key, const char *value);
-extern void xpc_dictionary_set_int64(xpc_object_t dict, const char *key, int64_t value);
-extern char *xpc_copy_description(xpc_object_t object);
-extern void xpc_release(xpc_object_t object);
-extern void xpc_retain(xpc_object_t object);
+#import <xpc/xpc.h>
+#import <sys/sysctl.h>
+extern "C" char **environ;
 
 /*
  * TetherMe Reborn  —  iOS 15–17 (rootless / roothide)
@@ -83,8 +76,7 @@ struct tmr_rt_msghdr {
     struct tmr_rt_metrics rtm_rmx;
 };
 
-extern int sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp,
-                  void *newp, size_t newlen);
+/* sysctl 已由 <sys/sysctl.h> 声明。 */
 
 #define TMR_DOMAIN CFSTR("com.tmr.tethermereborn")
 #define TMR_TAG    @"[TetherMeReborn]"
