@@ -137,7 +137,10 @@ static NSMutableArray *gTMRRing;
 static CFAbsoluteTime gTMRLastMirror;
 
 static void TMRMirrorLog(NSString *line) {
-    if (!gTMRRing) gTMRRing = [NSMutableArray array];
+    /* MRC 下 [NSMutableArray array] 是自释放的，存进 static 必须 alloc/init，
+     * 否则池一倒这里就是给野指针发消息（SpringBoard 在 tmr_startService 里
+     * 崩在 -[NSObject doesNotRecognizeSelector:] 上就是这么来的）。 */
+    if (!gTMRRing) gTMRRing = [[NSMutableArray alloc] init];
     [gTMRRing addObject:line];
     while (gTMRRing.count > 80) [gTMRRing removeObjectAtIndex:0];
 
@@ -635,6 +638,17 @@ static NSString *TMRResolveSource(void) {
     return sel;
 }
 
+/* 把「当前隧道叫什么」写进偏好域，给 misd 用（misd 的沙盒可能看不到接口）。
+ * 只在非 misd 的进程里写，调用点：StartService 那一刻 + 注入后 2 秒。 */
+static void TMRCacheTunnelPref(void) {
+    if ([[[NSProcessInfo processInfo] processName] isEqualToString:@"misd"]) return;
+    NSString *tun = TMRPickVPNInterface();
+    if (!tun.length || !TMRIsTunnel(tun.UTF8String)) return;
+    CFPreferencesSetValue(CFSTR("lastTunnel"), (__bridge CFStringRef)tun,
+                          TMR_DOMAIN, CFSTR("mobile"), kCFPreferencesAnyHost);
+    CFPreferencesAppSynchronize(TMR_DOMAIN);
+}
+
 /* ── 真正的 netrb API（依据 NETRB 私有头，iOS 上的两个入口） ──
  *
  *   bool _NETRBClientSetGlobalServiceState(NETRBClientRef client, netrbState state);
@@ -860,6 +874,7 @@ static bool tmr_startService(void *client, char *extName, int opMode, int bridge
                              xpc_object_t param) {
     TMRLOG(@"StartService：extName=%s opMode=%d bridge=%d", extName ?: "(null)", opMode, bridgeType);
     TMRDumpXPC(param, @"  原始参数");
+    TMRCacheTunnelPref();      /* 记下此刻的隧道名，misd 侧改写规则要用 */
 
     if (!tmr_origNETRBStartService) return false;
     if (!extName || !TMRShareVPNEnabled()) {
@@ -964,6 +979,13 @@ static BOOL tmr_pfHooked;
 static BOOL TMRShouldBlockPF(void) {
     if (!TMRShareVPNEnabled()) return NO;
 
+    /* 1.13.0 实测结论：在 iOS 17.0.2 上把整组 pf 事务拦掉，misd 会直接把这次
+     * 热点启动放弃——netrb 报 1023 但 bridge100 根本不出现，客户端连不上，
+     * 之后连 SetGlobalServiceState(1022) 都会卡死在 XPC 里，设置页闪退。
+     * 所以这条路默认关闭，只有显式打开 pfBlockRules 才走（留作实验）。
+     * 真正该做的是「改写规则」（nat on utun7，去掉 rtable 2），不是整组丢弃。 */
+    if (!TMRBoolPref(CFSTR("pfBlockRules"), NO)) return NO;
+
     /* 只有「主路由表的默认路由确实落在隧道上」才拦。此时客户端流量回落到
      * 主表就会进隧道，拦了才是净收益；若 VPN 是分应用/分域名模式（默认路由
      * 还是 pdp_ip0），拦了会既没 NAT 也不进隧道，热点直接断——那种情况必须
@@ -977,6 +999,7 @@ static BOOL TMRShouldBlockPF(void) {
 }
 
 static int64_t tmr_PFUserBeginRules(int64_t a1) {
+    if (TMRDebugEnabled()) TMRLOG(@"PFUserBeginRules(%lld)", (long long)a1);
     if (!TMRShouldBlockPF()) {
         return tmr_origPFBegin ? tmr_origPFBegin(a1) : 0;
     }
@@ -984,19 +1007,89 @@ static int64_t tmr_PFUserBeginRules(int64_t a1) {
     return 1;
 }
 
-static int64_t tmr_PFUserAddRule(int64_t a1, int64_t a2, xpc_object_t rule) {
-    if (!TMRShouldBlockPF()) {
-        return tmr_origPFAddRule ? tmr_origPFAddRule(a1, a2, rule) : 0;
+/* 把 netrb 的 IPv4 NAT 规则改写到隧道上。
+ *
+ * 实测 iOS 17.0.2 传给 PFUserAddRule 的 IPv4 NAT 规则是这样（dump 原文）：
+ *   action      = 4
+ *   interface   = "pdp_ip0"
+ *   nat-rdr-address { address-dyninterface = "pdp_ip0:0", address-lowPort = 32768, … }
+ *   from        { address-number = "172.20.10.1/28" }
+ * 只把 interface 和 address-dyninterface 换成 utunN，其余整份原样透传：
+ * 客户端流量照旧从 bridge100 进来，pf 做完 NAT 之后从隧道出去。
+ * 整组丢弃（1.13.0 早先的做法）会把热点启动直接弄挂，别再用。 */
+static BOOL TMRIsCellularIface(const char *n) {
+    return n && strncmp(n, "pdp_ip", 6) == 0;
+}
+
+/* misd 是 root 但带沙盒，getifaddrs/sysctl 都可能被拒——那样在 misd 里就
+ * 找不到 utunN。兜底：别的进程（SpringBoard、设置）每几秒把看到的隧道名写进
+ * 偏好 lastTunnel，misd 直接读它。 */
+static NSString *TMRTunnelForRewrite(void) {
+    NSString *tun = TMRPickVPNInterface();
+    if (tun.length && TMRIsTunnel(tun.UTF8String)) return tun;
+    NSString *cached = TMRStrPref(CFSTR("lastTunnel"), nil);
+    if (cached.length && TMRIsTunnel(cached.UTF8String)) return cached;
+    return nil;
+}
+
+static xpc_object_t TMRRewrittenNATRule(xpc_object_t rule) {
+    if (!rule || xpc_get_type(rule) != XPC_TYPE_DICTIONARY) return NULL;
+
+    /* 注意：规则里的数字都是 XPC_TYPE_UINT64，用 xpc_dictionary_get_int64 读
+     * 会得到 0（这就是改写一直不触发的原因），必须用 get_uint64。
+     * 默认关闭：实测 iOS 17.0.2 + Shadowrocket 时，把 NAT 出口改到 utunN 之后
+     * 客户端连 IPv4 都不通、Shadowrocket 连接列表也没有任何动静（转发进 TUN 的
+     * 包没被处理），所以这条路暂时只留作实验开关。 */
+    if (!TMRBoolPref(CFSTR("rewriteNat"), NO)) return NULL;
+    uint64_t action = xpc_dictionary_get_uint64(rule, "action");
+    const char *iface = xpc_dictionary_get_string(rule, "interface");
+    if (action != 4 || !TMRIsCellularIface(iface)) return NULL;
+
+    /* 走到这里说明确实看到 IPv4 NAT 规则了：把三个判断依据一次性打出来，
+     * 免得每次都要靠猜（misd 里读偏好、看接口都可能被沙盒挡住）。 */
+    BOOL rw = TMRBoolPref(CFSTR("rewriteNat"), YES);
+    BOOL sv = TMRShareVPNEnabled();
+    NSString *tun = (rw && sv) ? TMRTunnelForRewrite() : nil;
+    TMRLOG(@"NAT 规则判定：rewriteNat=%d shareVPN=%d 隧道=%@ iface=%s",
+           rw ? 1 : 0, sv ? 1 : 0, tun ?: @"(无)", iface);
+    if (!rw || !sv || !tun.length) return NULL;
+    if (strcmp(iface, tun.UTF8String) == 0) return NULL;
+
+    xpc_object_t copy = xpc_copy(rule);          /* 深拷贝，改副本不动原对象 */
+    if (!copy) return NULL;
+    xpc_dictionary_set_string(copy, "interface", tun.UTF8String);
+    xpc_object_t nat = xpc_dictionary_get_value(copy, "nat-rdr-address");
+    if (nat && xpc_get_type(nat) == XPC_TYPE_DICTIONARY) {
+        NSString *dyn = [tun stringByAppendingString:@":0"];
+        xpc_dictionary_set_string(nat, "address-dyninterface", dyn.UTF8String);
     }
-    /* 只在调试开关打开时打印，规则描述很长 */
+    TMRLOG(@"NAT 规则已改写：%@ → %@（客户端流量走隧道出口）", @(iface), tun);
+    return copy;                                  /* 调用方负责 xpc_release */
+}
+
+static int64_t tmr_PFUserAddRule(int64_t a1, int64_t a2, xpc_object_t rule) {
+    /* 抓规则原文：调试开关一开就把 misd 真正传进来的东西原样打印出来，
+     * 这是搞清「nat on pdp_ip0 / rtable 2」在 xpc 里长什么样的唯一办法。 */
     if (TMRDebugEnabled()) {
         char *d = rule ? xpc_copy_description(rule) : NULL;
-        if (d) { TMRLOG(@"  丢弃规则：%s", d); free(d); }
+        TMRLOG(@"misd 规则 %lld/%lld：%s", (long long)a1, (long long)a2, d ? d : "(空)");
+        if (d) free(d);
+    }
+    xpc_object_t replaced = TMRRewrittenNATRule(rule);
+    if (replaced) {
+        int64_t r = tmr_origPFAddRule ? tmr_origPFAddRule(a1, a2, replaced) : 0;
+        xpc_release(replaced);
+        return r;
+    }
+    if (!TMRShouldBlockPF()) {
+        return tmr_origPFAddRule ? tmr_origPFAddRule(a1, a2, rule) : 0;
     }
     return 1;
 }
 
 static int64_t tmr_PFUserCommitRules(int64_t a1, int64_t a2, int64_t a3, int64_t a4) {
+    if (TMRDebugEnabled()) TMRLOG(@"PFUserCommitRules(%lld,%lld,%lld,%lld)",
+                                  (long long)a1, (long long)a2, (long long)a3, (long long)a4);
     if (!TMRShouldBlockPF()) {
         return tmr_origPFCommit ? tmr_origPFCommit(a1, a2, a3, a4) : 0;
     }
@@ -1026,7 +1119,7 @@ static void TMRInstallPacketFilterHooks(void) {
                      "PFUserCommitRules");
     TMRHookSymbolRaw(a, (void *)tmr_PFUserAddRule, (void **)&tmr_origPFAddRule,
                      "PFUserAddRule");
-    TMRLOG(@"已接管 misd 的 pf 配置：开热点时不会再装 nat on pdp_ip0 / rtable 2");
+    TMRLOG(@"已挂载 misd 的 pf 事务接口（规则字段都是 XPC_TYPE_UINT64）");
 }
 
 /* ──────────────  SpringBoard:  status-bar ("blue bar")  ────────────── */
@@ -1213,9 +1306,14 @@ __attribute__((constructor)) static void TMRInit(void) {
             });
         }
 
-        /* 2 秒后（主程序已经跑起来）再把日志、偏好那两路打开 */
+        /* 2 秒后（主程序已经跑起来）再把日志、偏好那两路打开，并存一次当前隧道名 */
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
-                       TMRHookQueue(), ^{ @autoreleasepool { TMREnableFileLogging(); } });
+                       TMRHookQueue(), ^{
+            @autoreleasepool {
+                TMREnableFileLogging();
+                TMRCacheTunnelPref();
+            }
+        });
     }
 }
 

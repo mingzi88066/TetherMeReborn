@@ -44,3 +44,46 @@
    删掉这个空文件再 respring 就退出；删之前要用户明确同意。
    注意它和 CCSupport 那类崩溃无关：`SpringBoard-2026-12-08-005459.ips` 那次是
    `ControlCenterUI / CCSupport` 的 `setValue:forKey:` 抛异常，不是本插件。
+
+## 热点侧实测（iOS 17.0.2 + roothide，2026-12-08）
+
+### misd 的 PF 事务长什么样
+`misd`（`com.apple.MobileInternetSharing`，`/usr/libexec/misd`）通过 PacketFilter 框架
+的 `PFUserBeginRules / PFUserAddRule / PFUserCommitRules` 装规则。**所有字段都是
+`XPC_TYPE_UINT64`**，用 `xpc_dictionary_get_int64` 读会得到 0——必须用
+`xpc_dictionary_get_uint64`（改写逻辑一开始就是被这个坑废掉的）。
+
+IPv4 那组（transaction id 的第一个参数、第二参数 0）里，NAT 规则是：
+
+```
+action     = 4
+interface  = "pdp_ip0"
+nat-rdr-address { address-dyninterface = "pdp_ip0:0", address-lowPort = 32768, … }
+from            { address-number = "172.20.10.1/28" }
+```
+
+还有 `action = 2` 的 scrub（pdp_ip0 / bridge100）、`action = 5` 的 DHCP、
+`action = 8` 的端口转发、`action = 0` 的 pass。IPv6 那组（第二参数 1）只有
+family 30 的 pass 规则（interface=bridge100，有的带 `rtableid`）。
+
+### 试过但**不通**的两条路（都已默认关闭，留作开关）
+1. `pfBlockRules`：整组丢弃 misd 的 pf 事务 → misd 直接放弃这次热点启动：
+   netrb 报 1023 但 `bridge100` 不出现，客户端连不上；之后连
+   `SetGlobalServiceState(1022)` 都会卡死在 XPC 里，设置页闪退（看门狗杀进程，
+   没有崩溃报告）。**绝对不要再默认打开。**
+2. `rewriteNat`：把 NAT 规则的 `interface` / `address-dyninterface` 改成 `utunN`
+   → 改写确实生效（日志 `NAT 规则已改写：pdp_ip0 → utun5`），热点也能正常起来，
+   但客户端连 IPv4 都不通，Shadowrocket 的连接列表里一条都没有：转发进 TUN 的包
+   没被 VPN 处理。所以默认关闭。
+
+### 其它踩到的坑
+- **不要在热点开着的时候重启 misd**：misd 就是 netrb 的服务端，杀掉后 bridge 消失、
+  状态卡在 1023，只能重启手机恢复。正确顺序是：关热点 → 重启 misd → 开热点。
+- iPhone 开着 Wi-Fi 关联时开热点，`bridge100` 有可能建不起来；关掉 Wi-Fi 再开就正常。
+- misd 里 `getifaddrs`/`sysctl` 可能被沙盒挡住，找不到隧道名；兜底是让
+  SpringBoard / 设置进程把 `lastTunnel` 写进偏好域，misd 读它
+  （`TMRCacheTunnelPref` / `TMRTunnelForRewrite`）。
+- 这台机器上**没有 pfctl、也没有 netstat**（`/sbin/pfctl` 不存在），
+  只能通过 netrb 的事务接口动规则，别指望命令行兜底。
+- 客户端「自动走代理」做不到：DHCP `option 252`（WPAD）只有对方手动开了
+  「自动代理」才会读，iOS / Android 默认都是关的。
