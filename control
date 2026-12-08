@@ -1,6 +1,6 @@
 Package: com.tmr.tethermereborn
 Name: TetherMe Reborn
-Version: 1.12.0
+Version: 1.13.0
 Architecture: iphoneos-arm64e
 Description: TetherMe 的现代重实现（iOS 15-17，支持隐根 roothide / 无根 rootless）。让被运营商屏蔽「个人热点」的机型重新出现热点入口，共享流量走手机自身的上网 APN，并可指定共享所用的上联接口。
 Maintainer: TetherMe Reborn

@@ -50,17 +50,22 @@ fi
 # -F 只给链接器：clang 的 -F 也会参与头文件查找，会把 Foundation 头指到桩目录
 LDFLAGS="$LDFLAGS -Wl,-F$LIBS/Frameworks"
 
+# 2. 主 dylib：完整实现（Tweak.mm）
 for a in $ARCHS; do
   clang -arch "$a" $CFLAGS -dynamiclib $LDFLAGS \
     -install_name "/Library/MobileSubstrate/DynamicLibraries/TetherMeReborn.dylib" \
-    -framework Foundation -framework CoreFoundation \
+    -framework Foundation -framework CoreFoundation -framework SystemConfiguration \
     -o "$stage/TetherMeReborn.$a.dylib" Tweak.mm || exit 1
+done
+
+# 3. 命令行工具
+for a in $ARCHS; do
   clang -arch "$a" $CFLAGS $LDFLAGS \
     -framework Foundation -framework CoreFoundation -framework SystemConfiguration \
     -o "$stage/toggletether.$a" tool/toggletether.m || exit 1
 done
 
-# 2. 合并架构、签名
+# 4. 合并架构、签名
 DYLIB_ARCHS=""
 BIN_ARCHS=""
 for a in $ARCHS; do
@@ -74,9 +79,9 @@ rm -f "$stage"/TetherMeReborn.arm64.dylib "$stage"/TetherMeReborn.arm64e.dylib \
 
 ldid -S "$stage/TetherMeReborn.dylib" "$stage/toggletether"
 
-# 3. 检查：不允许出现 __Z 开头的未解析符号
+# 5. 检查：不允许出现 __Z 开头的未解析符号（C++ 修饰会让注入直接失败）
 if nm -u "$stage/TetherMeReborn.dylib" | grep '__Z'; then
-  echo "ERROR: undefined decorated (__Z) symbols remain" >&2
+  echo "ERROR: undefined decorated (__Z) symbols remain in TetherMeReborn" >&2
   exit 1
 fi
 if nm -u "$stage/toggletether" | grep '__Z'; then
@@ -84,7 +89,7 @@ if nm -u "$stage/toggletether" | grep '__Z'; then
   exit 1
 fi
 
-# 4. 布局
+# 6. 布局
 PKG="$stage/pkg"
 mkdir -p "$PKG${APELIN_PREFIX}/Library/MobileSubstrate/DynamicLibraries" \
          "$PKG${APELIN_PREFIX}/Library/PreferenceLoader/Preferences" \
@@ -96,8 +101,8 @@ if [ -d layout/Library/PreferenceLoader/Preferences ]; then
   cp -R layout/Library/PreferenceLoader/Preferences/. "$PKG${APELIN_PREFIX}/Library/PreferenceLoader/Preferences/"
 fi
 cp "$stage/toggletether" "$PKG${APELIN_PREFIX}/usr/bin/toggletether"
-# 工具权限
-chmod 755 "$PKG${APELIN_PREFIX}/usr/bin/toggletether" "$PKG${APELIN_PREFIX}/Library/MobileSubstrate/DynamicLibraries/TetherMeReborn.dylib"
+chmod 755 "$PKG${APELIN_PREFIX}/usr/bin/toggletether" \
+          "$PKG${APELIN_PREFIX}/Library/MobileSubstrate/DynamicLibraries/TetherMeReborn.dylib"
 
 VERSION="$(sed -n 's/^Version: //p' control | head -1)"
 sed -e "s/^Architecture:.*/Architecture: $APELIN_ARCHITECTURE/" control > "$PKG/DEBIAN/control"

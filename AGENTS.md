@@ -16,3 +16,31 @@
 ## 关键修复
 `Tweak.mm` 与 `tool/toggletether.m` 顶部手写的裸 `extern` xpc/sysctl 声明在 C++ 下会被修饰（`__Z11xpc_releasePv`），
 已改成 `#import <xpc/xpc.h>`、`#import <sys/sysctl.h>`，并给 `Tweak.mm` 的 `environ` 加 `extern "C"`。
+
+## 1.13.0：安全模式/黑屏的真正原因（已修）
+1. **悬空指针**：`TMRProcTag()` / `TMRLogPaths()` 把 `stringWithFormat`、`@[...]` 这类自释放对象存进 static
+   （MRC 下没有 ARC 的强引用），autorelease 池倒掉后就是野指针，下一次 `TMRLOG` 格式化 `%@` 直接崩。
+   实测 chronod 每 10 秒崩一次、ReportCrash 被反复拉起。→ 存 static 一律 `retain`。
+2. **dyld 锁里挂函数**：`_dyld_register_func_for_add_image` 的回调是在 dyld 锁里跑的，原来直接在回调里
+   `dlopen`/`dlsym`/`MSHookFunction`，会重入 dyld。→ 回调只翻标志位，挂钩全部 `dispatch_async` 到
+   自己的串行队列 `TMRHookQueue()`。
+3. **注入瞬间做 I/O**：constructor 里写沙盒文件 + 同步 cfprefsd，等于给看门狗递刀子（12:57 那次 SpringBoard
+   卡在 jbserver 的 trust XPC 上被判死机，ellekit 随即写了 `/var/mobile/.eksafemode` 进安全模式）。
+   → 注入阶段只 `NSLog`，文件/偏好两路延迟 2 秒（`TMREnableFileLogging()`）再把缓冲补写出去。
+4. **roothide 注入比过滤器宽松**：实测 ReportCrash、chronod 这类不在 plist 里的进程也会被注入。
+   → constructor 第一件事按进程名/包名过白名单 `TMRProcessIsTarget()`，不是目标进程立刻返回、不打日志。
+
+## 本机怎么验证
+1. `apelin_project_build`（脚本产出唯一 deb）。
+2. `apelin_package_install`。
+3. SpringBoard 里的插件要 respring 才生效：`apelin_device_respring`。
+   CommCenter / misd 只在自己重启后才加载，respring 不会重启它们。
+4. 证据只认日志文件：
+   - 真实根：`/rootfs/var/mobile/Library/Logs/TetherMeReborn.log`（SpringBoard/Preferences 能写这里）
+   - `/rootfs/var/mobile/Media/TetherMeReborn.log`（权限够的进程会写这里，超过 512KB 会被自动删掉重开）
+   `apelin_package_confirm_loaded` 找的是 `ApelinLoaded <buildID>` 这种标记行，本工作区的 dylib 没有，
+   所以它永远报 loaded:false，别用它的 filter/loaded 判断。
+5. 进了安全模式 = ellekit 写了标记文件 `/var/mobile/.eksafemode`（在 jbroot 的 var/mobile 里）。
+   删掉这个空文件再 respring 就退出；删之前要用户明确同意。
+   注意它和 CCSupport 那类崩溃无关：`SpringBoard-2026-12-08-005459.ips` 那次是
+   `ControlCenterUI / CCSupport` 的 `setValue:forKey:` 抛异常，不是本插件。

@@ -91,13 +91,15 @@ static NSArray *TMRLogPaths(void) {
     static NSArray *paths;
     if (!paths) {
         /* Media 放第一位：「文件」App 里的「我的 iPhone」直接能打开，
-         * 用户不用装 Filza 也能把日志截图发过来。Library/Logs 留给常规情况。 */
-        paths = @[
+         * 用户不用装 Filza 也能把日志截图发过来。Library/Logs 留给常规情况。
+         * 注意：MRC 下 @[...] 是自释放的，存进 static 必须自己 retain，
+         * 否则 autoleak 池一倒这个指针就悬空（freed 指针再发给 %@ 会直接崩）。 */
+        paths = [@[
             @"/var/mobile/Media/TetherMeReborn.log",
             @"/var/mobile/Library/Logs/TetherMeReborn.log",
             @"/var/tmp/TetherMeReborn.log",
             @"/tmp/TetherMeReborn.log",
-        ];
+        ] retain];
     }
     return paths;
 }
@@ -124,8 +126,9 @@ static void TMRWriteLogFile(NSString *msg) {
 static NSString *TMRProcTag(void) {
     static NSString *tag;
     if (!tag) {
-        tag = [NSString stringWithFormat:@"%@(%d)", [[NSProcessInfo processInfo] processName],
-                                          (int)getpid()];
+        /* 同上：stringWithFormat 是自释放的，缓存进 static 要 retain。 */
+        tag = [[NSString stringWithFormat:@"%@(%d)", [[NSProcessInfo processInfo] processName],
+                                          (int)getpid()] retain];
     }
     return tag;
 }
@@ -148,11 +151,40 @@ static void TMRMirrorLog(NSString *line) {
     CFPreferencesAppSynchronize(TMR_DOMAIN);
 }
 
+/* 注入瞬间（尤其是 SpringBoard 的 initializer 阶段）只走 NSLog：
+ * 那一路不但要写沙盒里的文件，还会同步 cfprefsd；在 dyld 跑 initializer
+ * 的时候做这些，等于给看门狗递刀子（12:57 那次 SpringBoard 被判死机、
+ * ellekit 直接进安全模式就是这么来的）。文件/偏好两路先攒着，2 秒后补写。 */
+static BOOL gTMRFileLogReady;
+static NSMutableArray *gTMREarlyLines;
+
+static void TMRLogSink(NSString *line) {
+    if (gTMRFileLogReady) {
+        TMRWriteLogFile(line);
+        TMRMirrorLog(line);
+        return;
+    }
+    if (!gTMREarlyLines) gTMREarlyLines = [[NSMutableArray alloc] init];
+    [gTMREarlyLines addObject:line];
+    while (gTMREarlyLines.count > 32) [gTMREarlyLines removeObjectAtIndex:0];
+}
+
+static void TMREnableFileLogging(void) {
+    if (gTMRFileLogReady) return;
+    gTMRFileLogReady = YES;
+    NSMutableArray *lines = gTMREarlyLines;
+    gTMREarlyLines = nil;
+    for (NSString *l in lines) {
+        TMRWriteLogFile(l);
+        TMRMirrorLog(l);
+    }
+    [lines release];
+}
+
 #define TMRLOG(fmt, ...) do { \
     NSString *__tmr_line = [NSString stringWithFormat:@"%@ %@ " fmt, TMR_TAG, TMRProcTag(), ##__VA_ARGS__]; \
     NSLog(@"%@", __tmr_line); \
-    TMRWriteLogFile(__tmr_line); \
-    TMRMirrorLog(__tmr_line); \
+    TMRLogSink(__tmr_line); \
 } while (0)
 
 /* ─────────────────────────  preferences  ───────────────────────── */
@@ -280,7 +312,11 @@ static BOOL TMRHookSymbolRaw(void *symbol, void *replace, void **orig, const cha
 static BOOL TMRHookSymbol(const char *name, void *replace, void **orig) {
     void *sym = TMRFindSymbol(name);
     if (!sym) {
-        TMRLOG(@"%@ 不存在（可能已改名或未加载）", [NSString stringWithUTF8String:name]);
+        /* 每个被注入的进程都刷一行会淹没日志（1.13 之前把 500KB 的日志刷满
+         * 就是这么来的），只在调试开关打开时记。 */
+        if (TMRDebugEnabled()) {
+            TMRLOG(@"%s 不存在（可能已改名或未加载）", name);
+        }
         return NO;
     }
     return TMRHookSymbolRaw(sym, replace, orig, name);
@@ -1067,51 +1103,120 @@ static NSString *TMRProcessName(void) {
 
 static BOOL tmr_ctHooked, tmr_netrbHooked, tmr_springboardHooked;
 
-/* CoreTelephony and Netrb are often loaded after us (or lazily on first
- * use), so hook them as soon as their image shows up. */
+/* 挂钩一律排到自己的串行队列上做。
+ *
+ * 原因（这正是 1.12 之前一注入就黑屏/进安全模式的主因）：dyld 的
+ * add-image 回调是在 dyld 锁里跑的，在里面 dlopen / dlsym / MSHookFunction
+ * 会重入 dyld，轻则死锁、重则直接把宿主进程干掉。回调里只翻标志位，
+ * 真正的挂钩等回调返回后在队列上执行。 */
+static dispatch_queue_t TMRHookQueue(void) {
+    static dispatch_queue_t q;
+    if (!q) q = dispatch_queue_create("com.tmr.tethermereborn.hook", DISPATCH_QUEUE_SERIAL);
+    return q;
+}
+
+/* CoreTelephony 和 Netrb 常常比我们晚加载（或者第一次用到才加载），
+ * 所以 image 一出现就去挂；这里只做扫描和标志位。 */
 static void TMRImageAdded(const struct mach_header *mh, intptr_t slide) {
     (void)mh; (void)slide;
+    BOOL wantCT = NO, wantNetrb = NO, wantPF = NO;
+
     uint32_t count = _dyld_image_count();
     for (uint32_t i = 0; i < count; i++) {
         const char *name = _dyld_get_image_name(i);
         if (!name) continue;
         if (!tmr_ctHooked && strstr(name, "CoreTelephony")) {
             tmr_ctHooked = YES;
-            TMRInstallCarrierHooks();
+            wantCT = YES;
         } else if (!tmr_netrbHooked && strstr(name, "Netrb")) {
             tmr_netrbHooked = YES;
-            TMRInstallNETRBHooks();
+            wantNetrb = YES;
         } else if (!tmr_pfHooked && strstr(name, "PacketFilter")) {
-            if ([TMRProcessName() isEqualToString:@"misd"]) TMRInstallPacketFilterHooks();
+            wantPF = YES;
         }
     }
+    if (wantPF && ![TMRProcessName() isEqualToString:@"misd"]) wantPF = NO;
+    if (!wantCT && !wantNetrb && !wantPF) return;
+
+    dispatch_async(TMRHookQueue(), ^{
+        @autoreleasepool {
+            if (wantCT) TMRInstallCarrierHooks();
+            if (wantNetrb) TMRInstallNETRBHooks();
+            if (wantPF) TMRInstallPacketFilterHooks();
+        }
+    });
+}
+
+/* SBTelephonyManager 来自 SpringBoard.framework，能不能拿到取决于它当时
+ * 加载到哪一步；取不到就隔 0.5 秒再试，最多 10 秒，之后放弃（蓝色状态条
+ * 不可用，其余功能不受影响）。 */
+static void TMRTryInstallSpringBoardHooks(int attempt) {
+    if (tmr_springboardHooked) return;
+    if (objc_getClass("SBTelephonyManager")) {
+        tmr_springboardHooked = YES;
+        TMRInstallSpringBoardHooks();
+        return;
+    }
+    if (attempt >= 20) {
+        TMRLOG(@"SpringBoard 里始终没有 SBTelephonyManager，跳过蓝色状态条");
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                   TMRHookQueue(), ^{ TMRTryInstallSpringBoardHooks(attempt + 1); });
+}
+
+/* 只活在该活的进程里。
+ *
+ * roothide 的注入器实际行为比 plist 字面更宽松（实测 ReportCrash、chronod
+ * 这类没列进去的进程也会被注入），而本插件会在被注入的进程里 dlopen、
+ * 挂 CoreTelephony/Netrb，落在无关进程里纯属风险。这里在 constructor 里
+ * 先按进程名/包名过一遍白名单：不是目标进程就立刻返回，一行日志都不打。 */
+static BOOL TMRProcessIsTarget(NSString *proc) {
+    static NSArray *allowed;
+    if (!allowed) {
+        allowed = [@[ @"SpringBoard",
+                      @"CommCenter", @"CommCenterClassic",
+                      @"misd", @"BTServer", @"UserEventAgent",
+                      @"wifid", @"sharingd",
+                      @"Preferences", @"MobileSlideShow" ] retain];
+    }
+    if (proc && [allowed containsObject:proc]) return YES;
+    NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
+    return [bid isEqualToString:@"com.apple.Preferences"];
 }
 
 __attribute__((constructor)) static void TMRInit(void) {
     @autoreleasepool {
         NSString *proc = TMRProcessName();
+        if (!TMRProcessIsTarget(proc)) return;
+
         TMRLOG(@"已注入 %@（uid=%d, pid=%d），shareVPN=%d", proc, (int)geteuid(), (int)getpid(),
                TMRShareVPNEnabled() ? 1 : 0);
 
-        /* 1.12.x 教训：constructor 太早跑，系统日志/文件系统都未必可用，而且
-         * 这里一旦崩溃（如 Settings）就是注入即死。初始化统一压到首个
-         * runloop tick，等主程序起来再挂钩子。 */
+        /* constructor 里只做三件不碰 dyld 锁、不碰别的进程的事：
+         * 打标记日志、注册 image 回调、按进程号排一次延迟挂钩。 */
         _dyld_register_func_for_add_image(TMRImageAdded);
 
         TMRImageAdded(NULL, 0);
 
-        if ([proc isEqualToString:@"SpringBoard"] && !tmr_springboardHooked) {
-            tmr_springboardHooked = YES;
-            TMRInstallSpringBoardHooks();
+        if ([proc isEqualToString:@"SpringBoard"]) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                           TMRHookQueue(), ^{ TMRTryInstallSpringBoardHooks(0); });
         }
 
         if ([proc isEqualToString:@"misd"]) {
             /* PacketFilter 可能比我们还晚加载，先立刻试一次，再等 1.5 秒补一次 */
-            TMRInstallPacketFilterHooks();
+            dispatch_async(TMRHookQueue(), ^{ @autoreleasepool { TMRInstallPacketFilterHooks(); } });
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
-                           dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                           TMRHookQueue(), ^{
                 @autoreleasepool { TMRInstallPacketFilterHooks(); }
             });
         }
+
+        /* 2 秒后（主程序已经跑起来）再把日志、偏好那两路打开 */
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                       TMRHookQueue(), ^{ @autoreleasepool { TMREnableFileLogging(); } });
     }
 }
+
+
